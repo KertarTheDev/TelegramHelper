@@ -54,7 +54,7 @@ Yazılı soru, fotoğraf ve sesli ileti gönderin. Bir deneme hatırlatıcısın
 
 ## Özel konuları ve geçmişi etkinleştirme
 
-BotFather’da özel sohbet konularını açın ve seçenek varsa kullanıcıların konu oluşturmasına izin verin. Bot sohbetinde konu açıp `/help` gönderin. Yanıtın aynı konuda kaldığını doğrulayın. Sahip kimlikleri her konuda kontrol edilir. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+BotFather’da botun özel sohbet konularını etkinleştirin. Otomatik olarak yeni bir konu başlatmak için botun ana sohbetinde soru, fotoğraf veya sesli mesaj gönderin. Düğmeyle konuyu açın ve o konunun geçmişini kullanmak için sonraki mesajları oraya gönderin. `/help` gibi komutlar geçerli sohbette veya konuda yanıtlanır. Sahip kimliği her konuda doğrulanır. Konular kapalıysa bot ana sohbeti kullanır. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 `$HELPER_HOME/config.toml` içinde `private_history_messages = 10` ayarını kullanın. Aralık 0–30’dur ve 0 geçmişi kapatır. Helper aynı konudaki en çok bu kadar önceki iletiyi kullanır. Metin, ses dökümü ve Telegram’ın teslimini onayladığı içerikli bot yanıtları dahildir. Geçmiş yeni işlenen iletilerle başlar ve yedi gün sonra sona erer. Komutlar, kendiliğinden gelen uyarılar ve hatırlatıcı bildirimleri sayılmaz. Ana sohbetin geçmişi ayrıdır. Onaylanan hatırlatıcılar ilk konuya, kendiliğinden gelen moderasyon uyarıları ana sohbete gider.
 

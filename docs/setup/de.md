@@ -54,7 +54,7 @@ Sende eine Textfrage, ein Foto und eine Sprachnachricht. Bestätige eine Testeri
 
 ## Private Themen und Verlauf aktivieren
 
-Aktiviere in BotFather Themen für Privatchats. Erlaube Benutzern das Erstellen von Themen, falls die Option angezeigt wird. Erstelle im Bot-Privatchat ein Thema und sende darin `/help`. Die Antwort sollte dort bleiben. Die Prüfung der Betreiber-IDs gilt in jedem Thema. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+Aktiviere in BotFather Themen für Privatchats des Bots. Sende eine Frage, ein Foto oder eine Sprachnachricht im Hauptchat, um automatisch ein Thema zu eröffnen. Öffne es über die Schaltfläche und sende Folgefragen dort, damit der Verlauf dieses Themas verwendet wird. Befehle wie `/help` antworten im aktuellen Chat oder Thema. Die Eigentümer-ID wird in jedem Thema geprüft. Sind Themen deaktiviert, verwendet der Bot den Hauptchat. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 Setze in `$HELPER_HOME/config.toml` `private_history_messages = 10`. Erlaubt sind 0 bis 30, wobei 0 den Verlauf deaktiviert. Helper verwendet bis zu dieser Anzahl vorangegangener Nachrichten desselben Themas, darunter Text, Transkripte und inhaltliche Bot-Antworten, deren Zustellung Telegram bestätigt hat. Der Verlauf beginnt mit neu verarbeiteten Nachrichten und läuft nach sieben Tagen ab. Befehle, unaufgeforderte Hinweise und fällige Erinnerungen werden nicht berücksichtigt. Der Hauptchat hat einen eigenen Verlauf. Bestätigte Erinnerungen gehen ins ursprüngliche Thema, automatische Moderationshinweise in den Hauptchat.
 

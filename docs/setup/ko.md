@@ -54,7 +54,7 @@ docker compose logs --tail=50 helper
 
 ## 개인 토픽 및 대화 기록 활성화
 
-BotFather에서 개인 채팅 토픽을 활성화하고 관련 옵션이 보이면 사용자의 토픽 생성도 허용하세요. 봇 채팅에서 토픽을 만들고 그 안에서 `/help`를 보내 답변이 같은 토픽에 오는지 확인하세요. 모든 토픽에서 소유자 ID를 검사합니다. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+BotFather에서 봇의 개인 채팅 토픽을 활성화하세요. 봇의 기본 채팅에서 질문, 사진 또는 음성 메시지를 보내면 토픽이 자동으로 생성됩니다. 버튼으로 토픽을 열고 그 안에서 후속 메시지를 보내면 해당 토픽의 기록을 사용합니다. `/help` 같은 명령은 현재 채팅이나 토픽에서 응답합니다. 모든 토픽에서 소유자 ID를 확인합니다. 토픽이 꺼져 있으면 봇은 기본 채팅을 사용합니다. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 `$HELPER_HOME/config.toml`에서 `private_history_messages = 10`을 설정하세요. 허용 범위는 0~30이며 0은 기록을 끕니다. Helper는 같은 토픽에서 이전 메시지를 해당 개수까지 사용합니다. 텍스트, 음성 전사, Telegram이 배달을 확인한 실제 답변이 포함됩니다. 새로 처리한 메시지부터 기록되며 7일 뒤 만료됩니다. 명령, 자동 경고, 예약 알림 통지는 포함되지 않습니다. 기본 채팅에는 독립적인 기록이 있습니다. 확인된 알림은 원래 토픽으로, 자동 운영 경고는 기본 채팅으로 전송됩니다.
 

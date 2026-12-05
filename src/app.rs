@@ -7,8 +7,8 @@ use crate::{
     },
     nonce, now,
     store::{
-        Job, JobLane, OwnerCommand, Store, dm, dm_payload, remember, remember_delivery, send,
-        send_conversation, verified_root,
+        Job, JobLane, OwnerCommand, Store, dm, dm_payload, queue_delivery, remember,
+        remember_delivery, send, send_conversation, verified_owner_message, verified_root,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -145,14 +145,14 @@ async fn poll(api: &Api, c: &Config, db: &Store) -> Result<()> {
 }
 async fn worker(model: &Model<'_>, lane: JobLane) -> Result<()> {
     loop {
-        let Some(job) = model.db.job(lane)? else {
+        let Some(mut job) = model.db.job(lane)? else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
         let job_model = Model::new(model.api, model.cfg, model.db);
         let model = &job_model;
         let result = match lane {
-            JobLane::OwnerRequest => private(model, &job).await,
+            JobLane::OwnerRequest => private(model, &mut job).await,
             JobLane::OwnerControl => owner_control(model, &job).await,
             JobLane::PublicComment => public(model, &job).await,
         };
@@ -343,7 +343,7 @@ async fn owner_control(m: &Model<'_>, j: &Job) -> Result<()> {
             m,
             j,
             &key,
-            "Send me a question, photo, or voice message. Commands: /status, /review, /reminders, /pause, /resume.",
+            "Send me a question, photo, or voice message. When private topics are enabled, start a conversation in the main chat and follow up in its topic. Commands: /status, /review, /reminders, /pause, /resume.",
             vec![],
         ),
         OwnerCommand::Status => status(m, j, &key),
@@ -362,9 +362,52 @@ async fn owner_control(m: &Model<'_>, j: &Job) -> Result<()> {
     }
 }
 
-async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
+async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) -> Result<()> {
+    let me = m.api.tg("getMe", json!({})).await?;
+    if me["has_topics_enabled"] != true {
+        return Ok(());
+    }
+    let name = format!("{label} {}", j.message);
+    let result = m
+        .api
+        .tg(
+            "createForumTopic",
+            json!({"chat_id":m.cfg.owner_chat_id,"name":name}),
+        )
+        .await?;
+    let topic = result["message_thread_id"]
+        .as_i64()
+        .filter(|&id| id > 1)
+        .ok_or("Telegram returned an invalid topic ID")?;
+    j.created_topic = Some(topic);
+    let mut db = m.db.conn()?;
+    let tx = db.transaction()?;
+    queue_delivery(
+        &tx,
+        &format!("{key}-starter"),
+        2,
+        "copyMessage",
+        &json!({"chat_id":m.cfg.owner_chat_id,"from_chat_id":m.cfg.owner_chat_id,
+            "message_id":j.message,"message_thread_id":topic,"disable_notification":true}),
+    )?;
+    let mut notice = dm_with_entities(m, 0, &format!("Continue in {name}."), vec![]);
+    if let Some(username) = me["username"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        notice["reply_markup"] = json!({"inline_keyboard":[[{"text":"Open topic","url":format!("https://t.me/{username}/{topic}")}]]});
+    }
+    send(&tx, &format!("{key}-topic"), 2, &notice)?;
+    tx.commit()?;
+    Ok(())
+}
+
+async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
     let c = m.cfg;
     let msg = &j.event["message"];
+    if j.chat != c.owner_chat_id || !verified_owner_message(msg, c) {
+        return Ok(());
+    }
     let text = msg["text"].as_str().unwrap_or("");
     let key = format!("dm-{}-{}", j.chat, j.message);
     if text.starts_with("/setup ") {
@@ -374,6 +417,25 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
     if OwnerCommand::parse(text).is_some() {
         return owner_control(m, j).await;
     }
+    let label = if msg["photo"].is_array() {
+        "Photo"
+    } else if msg["voice"].is_object() {
+        "Voice note"
+    } else if text.starts_with("/remind ") {
+        "Reminder"
+    } else if !text.trim().is_empty() {
+        "Conversation"
+    } else {
+        return Ok(());
+    };
+    if j.owner_topic() == 0 {
+        at_stage(
+            open_private_topic(m, j, &key, label).await,
+            "Telegram topic creation",
+        )?;
+    }
+    let msg = &j.event["message"];
+    let text = msg["text"].as_str().unwrap_or("");
     if let Some(photos) = msg["photo"].as_array() {
         let id = photos
             .iter()
@@ -1514,12 +1576,21 @@ mod tests {
         outputs: [(u16, Value); N],
         inspect: impl Fn(usize, &str, &Value) + Send + 'static,
     ) -> Result<std::thread::JoinHandle<()>> {
+        let (base, server) = mock_http(outputs, inspect)?;
+        api.use_mock_openai(base);
+        Ok(server)
+    }
+
+    fn mock_http<const N: usize>(
+        outputs: [(u16, Value); N],
+        inspect: impl Fn(usize, &str, &Value) + Send + 'static,
+    ) -> Result<(String, std::thread::JoinHandle<()>)> {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
         };
         let socket = TcpListener::bind("127.0.0.1:0")?;
-        api.use_mock_openai(format!("http://{}", socket.local_addr()?));
+        let base = format!("http://{}", socket.local_addr()?);
         let server = std::thread::spawn(move || {
             for (index, (status, value)) in outputs.into_iter().enumerate() {
                 let (mut stream, _) = socket.accept().unwrap();
@@ -1554,7 +1625,7 @@ mod tests {
                 .unwrap();
             }
         });
-        Ok(server)
+        Ok((base, server))
     }
 
     #[tokio::test]
@@ -1618,6 +1689,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn main_chat_request_opens_a_topic_and_starts_fresh_history() -> Result<()> {
+        let mut f = Fixture::new()?;
+        remember(&f.db.conn()?, 101, 0, 2, "user", "Old main chat context")?;
+        let outputs = [
+            (
+                200,
+                json!({"ok":true,"result":{"has_topics_enabled":true,"username":"helper_test_bot"}}),
+            ),
+            (200, json!({"ok":true,"result":{"message_thread_id":12}})),
+            (
+                200,
+                json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"search\":false,\"query\":null}"}]}]}),
+            ),
+            (
+                200,
+                json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":10},"output":[{"type":"message","content":[{"type":"output_text","text":"A solar calculator uses light."}]}]}),
+            ),
+        ];
+        let (base, server) = mock_http(outputs, |i, request, body| match i {
+            0 => assert!(request.starts_with("POST /botdummy/getMe ")),
+            1 => {
+                assert!(request.starts_with("POST /botdummy/createForumTopic "));
+                assert_eq!(*body, json!({"chat_id":101,"name":"Conversation 10"}));
+            }
+            _ => {
+                assert!(request.starts_with("POST /responses "));
+                let context: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+                assert_eq!(context["previous_messages"], json!([]));
+                assert_eq!(context["current_request"], "What is a solar calculator?");
+            }
+        })?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        let update = json!({"update_id":20,"message":{"message_id":10,"message_thread_id":1,
+            "chat":{"type":"private","id":101},"from":{"id":101},"text":"What is a solar calculator?"}});
+        let intruder = json!({"update_id":21,"message":{"message_id":11,
+            "chat":{"type":"private","id":101},"from":{"id":99},"text":"Unauthorized"}});
+        f.db.ingest(&f.config, &[update.clone(), intruder, update])?;
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model(), &mut job).await?;
+        server.join().unwrap();
+        assert!(f.db.job(JobLane::OwnerRequest)?.is_none());
+        let copy = f.db.next_outbound()?.unwrap();
+        assert_eq!(copy.method, "copyMessage");
+        assert_eq!(
+            copy.body,
+            json!({"chat_id":101,"from_chat_id":101,"message_id":10,
+            "message_thread_id":12,"disable_notification":true})
+        );
+        let link = f.db.next_outbound()?.unwrap().body;
+        assert!(link["message_thread_id"].is_null());
+        assert_eq!(
+            link["reply_markup"]["inline_keyboard"][0][0]["url"],
+            "https://t.me/helper_test_bot/12"
+        );
+        let answer = f.db.next_outbound()?.unwrap().body;
+        assert_eq!(answer["message_thread_id"], 12);
+        assert_eq!(answer["text"], "A solar calculator uses light.");
+
+        f.db.ingest(
+            &f.config,
+            &[
+                json!({"update_id":22,"message":{"message_id":15,"message_thread_id":12,
+            "chat":{"type":"private","id":101},"from":{"id":101},"text":"How much light?"}}),
+            ],
+        )?;
+        let next = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        assert_eq!(
+            f.db.private_history(&f.config, &next)?,
+            vec![json!({"role":"user","text":"What is a solar calculator?"})]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambiguous_topic_creation_is_never_replayed_or_sent_to_openai() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let (base, server) = mock_http(
+            [
+                (200, json!({"ok":true,"result":{"has_topics_enabled":true}})),
+                (
+                    502,
+                    json!({"ok":false,"description":"Synthetic ambiguous upstream error"}),
+                ),
+            ],
+            |i, request, _| {
+                assert!(request.starts_with(if i == 0 {
+                    "POST /botdummy/getMe "
+                } else {
+                    "POST /botdummy/createForumTopic "
+                }));
+            },
+        )?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        let update = json!({"update_id":20,"message":{"message_id":10,
+            "chat":{"type":"private","id":101},"from":{"id":101},"text":"Start a conversation"}});
+        f.db.ingest(&f.config, std::slice::from_ref(&update))?;
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        let err = private(&f.model(), &mut job).await.unwrap_err();
+        assert!(job_diagnostic(err.as_ref()).starts_with("Telegram topic creation failed"));
+        server.join().unwrap();
+        assert!(f.db.next_outbound()?.is_none());
+        let recovered = Store::new(f.dir.join("test.sqlite"))?;
+        recovered.ingest(&f.config, &[update])?;
+        assert!(recovered.job(JobLane::OwnerRequest)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn private_reply_uses_bounded_same_topic_context_and_returns_to_that_topic() -> Result<()>
     {
         let mut f = Fixture::new()?;
@@ -1657,9 +1838,9 @@ mod tests {
             );
         })?;
         f.db.ingest(&f.config,&[json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"Which mode should I use?"}})])?;
-        let job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
         let model = f.model();
-        private(&model, &job).await?;
+        private(&model, &mut job).await?;
         server.join().unwrap();
         let mut response = f.db.next_outbound()?.unwrap();
         assert_eq!(response.body["chat_id"], 101);
@@ -1713,8 +1894,8 @@ mod tests {
             }
         })?;
         f.db.ingest(&f.config,&[json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"When is it open?"}})])?;
-        let job = f.db.job(JobLane::OwnerRequest)?.unwrap();
-        private(&f.model(), &job).await?;
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model(), &mut job).await?;
         server.join().unwrap();
         let response = f.db.next_outbound()?.unwrap();
         assert_eq!(response.body["message_thread_id"], 7);

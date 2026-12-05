@@ -54,7 +54,7 @@ Invia una domanda, una foto e un messaggio vocale. Conferma un promemoria di tes
 
 ## Abilitare argomenti e cronologia privati
 
-In BotFather abilita gli argomenti per le chat private e, se disponibile, consenti agli utenti di crearli. Crea un argomento nella chat con il bot e invia `/help` per verificare che la risposta rimanga nello stesso argomento. Gli ID del proprietario vengono verificati in tutti gli argomenti. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+Attiva gli argomenti per le chat private del bot in BotFather. Invia una domanda, una foto o un messaggio vocale nella chat principale per creare automaticamente un argomento. Aprilo con il pulsante e invia lì i messaggi successivi per usare lo storico di quell’argomento. I comandi come `/help` rispondono nella chat o nell’argomento corrente. L’ID del proprietario viene verificato in ogni argomento. Con gli argomenti disattivati, il bot usa la chat principale. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 Imposta `private_history_messages = 10` in `$HELPER_HOME/config.toml`. Sono ammessi i valori da 0 a 30. Il valore 0 disattiva la memoria. Helper usa fino a quel numero di messaggi precedenti dello stesso argomento, inclusi testi, trascrizioni e risposte sostanziali consegnate secondo Telegram. La cronologia parte dai nuovi messaggi elaborati e scade dopo sette giorni. Esclude comandi, avvisi spontanei e notifiche dei promemoria. La chat principale ha una cronologia separata. I promemoria confermati tornano all’argomento di origine e gli avvisi spontanei di moderazione vanno nella chat principale.
 

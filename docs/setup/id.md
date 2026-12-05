@@ -54,7 +54,7 @@ Kirim pertanyaan teks, foto, dan pesan suara. Konfirmasi pengingat uji, mulai ul
 
 ## Mengaktifkan topik dan riwayat pribadi
 
-Aktifkan topik chat pribadi di BotFather dan izinkan pengguna membuatnya jika ada opsi tersebut. Buat topik dalam chat bot dan kirim `/help` untuk memastikan balasan tetap berada di topik itu. Pemeriksaan ID pemilik berlaku di semua topik. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+Aktifkan topik chat pribadi bot di BotFather. Kirim pertanyaan, foto, atau pesan suara di chat utama bot untuk membuka topik secara otomatis. Gunakan tombol untuk membuka topik dan kirim pesan lanjutan di sana agar riwayat topik tersebut digunakan. Perintah seperti `/help` membalas di chat atau topik saat ini. ID pemilik diperiksa di setiap topik. Saat topik dinonaktifkan, bot menggunakan chat utama. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 Atur `private_history_messages = 10` di `$HELPER_HOME/config.toml`. Nilainya 0–30, dan 0 mematikan riwayat. Helper menggunakan hingga sejumlah itu pesan sebelumnya dari topik yang sama, termasuk teks, transkrip dan jawaban substantif yang pengirimannya dikonfirmasi Telegram. Riwayat mulai dari pesan baru yang diproses dan kedaluwarsa setelah tujuh hari. Perintah, peringatan spontan dan notifikasi pengingat tidak dihitung. Chat utama memiliki riwayat tersendiri. Pengingat terkonfirmasi kembali ke topik asal, sedangkan peringatan moderasi spontan masuk chat utama.
 

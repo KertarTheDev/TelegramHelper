@@ -54,7 +54,7 @@ Envie uma pergunta escrita, uma foto e um áudio. Confirme um lembrete de teste,
 
 ## Ativar tópicos e histórico privados
 
-Ative os tópicos privados no BotFather e permita que usuários os criem se essa opção aparecer. Crie um tópico no chat do bot e use `/help` para verificar se a resposta chega ao mesmo tópico. A verificação dos IDs do proprietário vale para todos os tópicos. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+Ative os tópicos privados do bot no BotFather. Envie uma pergunta, foto ou mensagem de voz no chat principal para criar um tópico automaticamente. Use o botão para abrir o tópico e envie as próximas mensagens ali para usar o histórico daquele tópico. Comandos como `/help` respondem no chat ou tópico atual. O ID do proprietário é verificado em cada tópico. Com os tópicos desativados, o bot usa o chat principal. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 Em `$HELPER_HOME/config.toml`, ajuste `private_history_messages = 10`. O intervalo é de 0 a 30. Use 0 para desativar. O Helper usa até esse número de mensagens anteriores do mesmo tópico, incluindo textos, transcrições e respostas relevantes cuja entrega o Telegram confirmou. O histórico começa nas novas mensagens processadas e expira após sete dias. Comandos, alertas espontâneos e notificações de lembretes não entram no histórico. O chat principal tem histórico próprio. Lembretes confirmados retornam ao tópico de origem, e alertas espontâneos de moderação vão para o chat principal.
 

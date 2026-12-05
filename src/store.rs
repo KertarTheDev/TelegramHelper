@@ -40,12 +40,16 @@ pub struct Job {
     pub chat: i64,
     pub message: i64,
     pub root: i64,
+    pub created_topic: Option<i64>,
 }
 impl Job {
     pub fn owner_topic(&self) -> i64 {
-        self.event["message"]["message_thread_id"]
-            .as_i64()
-            .filter(|id| *id > 0)
+        self.created_topic
+            .or_else(|| {
+                self.event["message"]["message_thread_id"]
+                    .as_i64()
+                    .filter(|id| *id > 1)
+            })
             .unwrap_or(0)
     }
 }
@@ -185,11 +189,7 @@ impl Store {
             if msg["via_bot"].is_object() {
                 continue;
             }
-            if msg["chat"]["type"] == "private"
-                && chat == cfg.owner_chat_id
-                && msg["from"]["id"] == cfg.owner_user_id
-                && !edited
-            {
+            if !edited && verified_owner_message(msg, cfg) {
                 let lane = if msg["text"].as_str().and_then(OwnerCommand::parse).is_some() {
                     JobLane::OwnerControl
                 } else {
@@ -303,7 +303,7 @@ impl Store {
             "UPDATE jobs SET status='running' WHERE id=(SELECT id FROM jobs WHERE lane=?1 AND status='queued' ORDER BY id LIMIT 1) RETURNING id,event,chat,message,root",
             [lane as i64], |r| {
                 let value:String = r.get(1)?;
-                Ok(Job{id:r.get(0)?,event:serde_json::from_str(&value).unwrap_or(Value::Null),chat:r.get(2)?,message:r.get(3)?,root:r.get(4)?})
+                Ok(Job{id:r.get(0)?,event:serde_json::from_str(&value).unwrap_or(Value::Null),chat:r.get(2)?,message:r.get(3)?,root:r.get(4)?,created_topic:None})
             }).optional()?)
     }
     pub fn finish(&self, id: i64, failed: bool) -> Result<()> {
@@ -381,13 +381,31 @@ fn invalidate(db: &Connection, chat: i64, id: i64, field: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn verified_owner_message(msg: &Value, c: &Config) -> bool {
+    msg["chat"]["type"] == "private"
+        && msg["chat"]["id"] == c.owner_chat_id
+        && msg["from"]["id"] == c.owner_user_id
+}
+
 pub fn verified_root(value: &Value, channel: i64) -> bool {
     value["is_automatic_forward"] == true
         && value["forward_origin"]["type"] == "channel"
         && value["forward_origin"]["chat"]["id"] == channel
 }
 pub fn send(db: &Connection, key: &str, priority: i64, body: &Value) -> Result<()> {
-    db.execute("INSERT OR IGNORE INTO outbound(key,priority,method,body,due) VALUES(?1,?2,'sendMessage',?3,?4)",params![key,priority,body.to_string(),now()])?;
+    queue_delivery(db, key, priority, "sendMessage", body)
+}
+pub fn queue_delivery(
+    db: &Connection,
+    key: &str,
+    priority: i64,
+    method: &str,
+    body: &Value,
+) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO outbound(key,priority,method,body,due) VALUES(?1,?2,?3,?4,?5)",
+        params![key, priority, method, body.to_string(), now()],
+    )?;
     Ok(())
 }
 pub fn dm(db: &Connection, c: &Config, key: &str, priority: i64, text: &str) -> Result<()> {

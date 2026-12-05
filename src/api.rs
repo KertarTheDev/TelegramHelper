@@ -10,6 +10,7 @@ use std::{
 pub struct Api {
     client: Client,
     telegram: String,
+    telegram_base: String,
     openai: String,
     openai_base: String,
 }
@@ -50,6 +51,7 @@ impl Api {
         Ok(Self {
             client,
             telegram,
+            telegram_base: "https://api.telegram.org".into(),
             openai,
             openai_base: "https://api.openai.com/v1".into(),
         })
@@ -58,8 +60,8 @@ impl Api {
         let req = self
             .client
             .post(format!(
-                "https://api.telegram.org/bot{}/{method}",
-                self.telegram
+                "{}/bot{}/{method}",
+                self.telegram_base, self.telegram
             ))
             .json(&payload);
         let result = response(req).await?;
@@ -76,6 +78,10 @@ impl Api {
                 .json(&payload),
         )
         .await
+    }
+    #[cfg(test)]
+    pub fn use_mock_telegram(&mut self, base: String) {
+        self.telegram_base = base;
     }
     #[cfg(test)]
     pub fn use_mock_openai(&mut self, base: String) {

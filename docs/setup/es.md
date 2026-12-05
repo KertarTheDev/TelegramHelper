@@ -54,7 +54,7 @@ Envía una pregunta, una foto y un audio. Confirma un recordatorio de prueba, re
 
 ## Habilitar temas privados e historial
 
-Activa los temas de chats privados en BotFather y permite que los usuarios los creen si aparece la opción. Crea un tema en el chat con el bot y envía allí `/help` para confirmar que la respuesta llega al mismo tema. Los ID del propietario se verifican en todos los temas. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+Activa los temas de chats privados del bot en BotFather. Envía una pregunta, foto o mensaje de voz en el chat principal para abrir un tema automáticamente. Usa el botón para abrirlo y envía allí los mensajes de seguimiento para aprovechar su historial. Los comandos como `/help` responden en el chat o tema actual. El ID del propietario se verifica en cada tema. Con los temas desactivados, el bot usa el chat principal. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 En `$HELPER_HOME/config.toml`, define `private_history_messages = 10`. Puedes elegir de 0 a 30. El 0 desactiva el historial. Helper usa hasta ese número de mensajes previos del mismo tema, incluidos textos, transcripciones y respuestas útiles cuya entrega haya confirmado Telegram. Solo incluye mensajes nuevos procesados por el bot y caduca a los siete días. No incluye comandos, avisos espontáneos ni notificaciones de recordatorios. El chat principal tiene su propio historial. Los recordatorios confirmados llegan al tema de origen y los avisos espontáneos de moderación al chat principal.
 

@@ -54,7 +54,7 @@ Envoyez une question, une photo et un message vocal. Confirmez un rappel de test
 
 ## Activer les sujets et l’historique privés
 
-Activez les sujets privés dans BotFather et autorisez les utilisateurs à en créer si l’option existe. Créez un sujet dans la discussion du bot et envoyez-y `/help` pour vérifier que la réponse reste dans ce sujet. Les identifiants du propriétaire sont contrôlés dans tous les sujets. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+Activez les sujets privés du bot dans BotFather. Envoyez une question, une photo ou un message vocal dans la discussion principale pour créer automatiquement un sujet. Ouvrez-le avec le bouton et envoyez-y les messages suivants pour utiliser son historique. Les commandes comme `/help` répondent dans la discussion ou le sujet en cours. L’identifiant du propriétaire est vérifié dans chaque sujet. Si les sujets sont désactivés, le bot utilise la discussion principale. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 Dans `$HELPER_HOME/config.toml`, réglez `private_history_messages = 10`. La valeur va de 0 à 30. La valeur 0 désactive l’historique. Helper utilise jusqu’à ce nombre de messages antérieurs du même sujet, dont les textes, transcriptions et réponses substantielles dont Telegram a confirmé la remise. L’historique commence avec les nouveaux messages traités et expire au bout de sept jours. Les commandes, alertes spontanées et notifications de rappel en sont exclues. La discussion principale a son propre historique. Les rappels confirmés reviennent au sujet d’origine et les alertes spontanées de modération vont dans la discussion principale.
 

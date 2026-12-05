@@ -54,7 +54,7 @@ docker compose logs --tail=50 helper
 
 ## 啟用私人主題和歷史紀錄
 
-在 BotFather 啟用私人對話主題，若出現選項，可允許使用者建立主題。在機器人對話建立主題並傳送 `/help`，確認回覆留在同一主題。每個主題都會核對擁有者 ID。 [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+在 BotFather 中為機器人啟用私人對話主題。在主對話中傳送問題、照片或語音訊息，即可自動建立主題。點選按鈕開啟主題並在其中傳送後續訊息，以使用該主題的歷史紀錄。`/help` 等指令會在目前的對話或主題中回覆。每個主題都會驗證擁有者 ID。關閉主題時，機器人會使用主對話。 [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 在 `$HELPER_HOME/config.toml` 設定 `private_history_messages = 10`。可填 0–30，0 會停用歷史紀錄。Helper 最多採用同一主題中指定數量的先前訊息，包括文字、語音逐字稿與 Telegram 確認送達的實質回覆。從新處理的訊息開始累積，七天後到期。指令、主動警示和排程提醒通知不計入。主對話有獨立的歷史紀錄。確認的提醒送回原主題，主動的內容管理警示則送往主對話。
 

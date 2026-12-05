@@ -52,7 +52,7 @@ Send a text question, a photo, and a voice note. Confirm a test reminder, restar
 
 ## Enable private topics and memory
 
-In BotFather, enable topics for the bot’s private chats and allow users to create topics if that option is shown. Open the bot DM in Telegram, create a topic, and send `/help` there to check that the answer stays in the topic. The owner ID checks apply to every topic. [Telegram private-chat topics](https://core.telegram.org/bots/features#topics-in-private-chats)
+Enable topics for the bot’s private chats in BotFather. Send a question, photo, or voice message in the main bot chat to start a topic automatically. Use the Open topic button and send follow-up messages there to continue with that topic’s history. Commands such as `/help` reply in the current chat or topic. The owner ID checks apply to every topic. With topics disabled, the bot uses the main chat. [Telegram private-chat topics](https://core.telegram.org/bots/features#topics-in-private-chats)
 
 In `$HELPER_HOME/config.toml`, set `private_history_messages = 10` to change the default window. Allowed values are 0–30 and 0 disables memory. Helper remembers up to that many preceding conversation messages in the same topic, including your text or voice transcripts and substantive bot replies that Telegram confirmed. History starts with new messages processed by Helper and expires after seven days. Commands, unsolicited alerts, and scheduled reminder notifications are outside the history window. The main chat has a separate history. Confirmed reminders return to their original topic, while unsolicited moderation alerts go to the main chat.
 
