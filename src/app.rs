@@ -1700,7 +1700,15 @@ mod tests {
                 assert!(body["tools"].is_null());
                 assert!(input.contains("Riverside Museum; private detail"));
             } else {
-                assert_eq!(body["tools"][0]["type"], "web_search");
+                assert_eq!(body["tools"], json!([{"type":"web_search"}]));
+                assert!(body.get("tool_choice").is_none());
+                assert_eq!(body["max_tool_calls"], 1);
+                assert!(
+                    body["instructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Use the web search tool")
+                );
                 assert_eq!(input, "Riverside Museum opening times [redacted]");
             }
         })?;

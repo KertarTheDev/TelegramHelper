@@ -263,9 +263,13 @@ impl<'a> Model<'a> {
         let mut body = json!({"model":model,"instructions":prompt,"input":input,"store":false,"reasoning":{"effort":"low"},"max_output_tokens":max_output});
         match mode {
             Mode::Search => {
-                body["tools"] = json!([{"type":"web_search","external_web_access":true}]);
-                body["tool_choice"] = json!("required");
+                // Live internet access is the hosted tool's default. Ask for a
+                // search in the prompt and validate its evidence on return.
+                body["tools"] = json!([{"type":"web_search"}]);
                 body["max_tool_calls"] = json!(1);
+                body["instructions"] = json!(format!(
+                    "{prompt}\nUse the web search tool for the current request and cite the sources you used."
+                ));
             }
             Mode::Schema(schema) => {
                 body["text"] = json!({"format":{"type":"json_schema","name":"helper_result","schema":schema,"strict":true}})

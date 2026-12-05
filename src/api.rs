@@ -241,9 +241,14 @@ fn safe_rejection(status: u16, error: &Value) -> &'static str {
             Some("input") => "input format rejected",
             Some("reasoning" | "reasoning.effort") => "model reasoning setting rejected",
             Some("text.format" | "text.format.schema") => "structured output setting rejected",
-            Some("tools" | "tools[0]" | "tools[0].type" | "tool_choice" | "max_tool_calls") => {
-                "tool setting rejected"
+            Some("tools" | "tools[0]" | "tools.0" | "tools[0].type" | "tools.0.type") => {
+                "web tool definition rejected"
             }
+            Some("tools[0].external_web_access" | "tools.0.external_web_access") => {
+                "web tool live access setting rejected"
+            }
+            Some("tool_choice" | "tool_choice.type") => "tool_choice rejected",
+            Some("max_tool_calls") => "max_tool_calls rejected",
             Some("max_output_tokens") => "output token limit rejected",
             _ => "request parameters rejected",
         },
@@ -263,6 +268,23 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn web_search_rejections_name_the_parameter_without_echoing_provider_text() {
+        for (parameter, expected) in [
+            ("tools[0].type", "web tool definition rejected"),
+            (
+                "tools.0.external_web_access",
+                "web tool live access setting rejected",
+            ),
+            ("tool_choice", "tool_choice rejected"),
+            ("max_tool_calls", "max_tool_calls rejected"),
+            ("private sentinel", "request parameters rejected"),
+        ] {
+            let body = json!({"param":parameter,"message":"private sentinel"});
+            assert_eq!(safe_rejection(400, &body), expected);
+        }
+    }
 
     #[tokio::test]
     async fn quota_failure_is_sanitized_and_retry_hint_is_parsed() -> Result<()> {
