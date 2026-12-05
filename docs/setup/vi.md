@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 Gửi câu hỏi văn bản, ảnh và tin nhắn thoại. Xác nhận lời nhắc thử, khởi động lại Helper và kiểm tra nhận tin trong chat riêng. Dùng `/remind task and date/time` để làm rõ chi tiết và `/reminders` để xem hoặc hủy lời nhắc.
 
+## Bật chủ đề và lịch sử riêng tư
+
+Bật chủ đề riêng tư trong BotFather và cho phép người dùng tạo chủ đề nếu có tùy chọn. Tạo chủ đề trong cuộc trò chuyện với bot và gửi `/help` để kiểm tra phản hồi trong cùng chủ đề. Bot kiểm tra ID của chủ sở hữu trong mọi chủ đề. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+Đặt `private_history_messages = 10` trong `$HELPER_HOME/config.toml`. Giá trị hợp lệ là 0–30, trong đó 0 tắt lịch sử. Helper dùng tối đa số tin nhắn trước đó trong cùng chủ đề, gồm văn bản, bản chép lời và phản hồi có nội dung mà Telegram đã xác nhận gửi thành công. Lịch sử bắt đầu từ tin nhắn mới được xử lý và hết hạn sau bảy ngày. Lệnh, cảnh báo tự động và thông báo nhắc việc không được tính. Cuộc trò chuyện chính có lịch sử riêng. Lời nhắc đã duyệt đến chủ đề gốc, còn cảnh báo kiểm duyệt tự động đến cuộc trò chuyện chính.
+
 ## Bật thảo luận công khai
 
 1. Dừng Helper và chạy `docker compose run --rm --no-deps helper discover public`. Đăng mã xác minh vào kênh thử nghiệm. Lệnh tiêu thụ cập nhật để tìm mã, nên hãy chạy trước khi theo dõi thường xuyên và giữ thời gian ngừng ngắn.
 2. Xác minh rồi nhập ID của kênh và nhóm. Đặt `public_enabled = true`, chạy lại `doctor` và khởi động dịch vụ. Kiểm tra bình luận thông thường, trả lời lồng nhau, quyền duyệt riêng của chủ sở hữu, trích dẫn và cảnh báo riêng trong nhóm thử trước khi dùng kênh thật.
-3. Báo cho người tham gia biết về việc xử lý tự động. Dùng `/pause` và `/resume` để điều khiển đăng bài, `/review` để xem bản nháp và báo cáo, `/status` để xem sự cố xử lý hoặc gửi. Kiểm duyệt tiếp tục khi tạm dừng đăng bài.
+3. Báo cho người tham gia biết về việc xử lý tự động. Dùng `/pause` và `/resume` để điều khiển đăng bài, `/review` để xem bản nháp và báo cáo, `/status` để xem sự cố xử lý hoặc gửi. Kiểm duyệt tiếp tục khi tạm dừng đăng bài. Chat riêng vẫn hoạt động. Phản hồi đã duyệt ở trong hàng đợi đến khi tiếp tục, trừ khi hết hạn hoặc luồng thảo luận gốc bị chỉnh sửa.
 
 ## Khôi phục và bảo trì
 

@@ -10,7 +10,7 @@
 | Public answers | Draft a short explanation or a gist of a complex question. Cite sources for researched facts and use Russian or English to match the comment. Publish a reply to the exact comment only after the owner approves it. Requests to build a large project are outside scope. |
 | Moderation | Privately alert the channel owner as soon as each case is flagged, including ambiguous cases with material signs of abuse. The owner investigates and takes any action in Telegram. |
 
-The pilot uses the owner’s bot DM for private requests, answers, and reminders, and one public channel with a linked discussion group for community replies. The owner-only Telegram channel is outside bot intake. Public intake is text-only with bounded thread context. A new comment on an old post remains eligible if the thread can be verified from delivered updates or saved state. Private prompts, media, transcripts, notes, and reminders stay separate from public replies and review cases.
+The pilot uses the owner’s bot DM for private requests, answers, and reminders, and one public channel with a linked discussion group for community replies. The owner-only Telegram channel is outside bot intake. Public intake is text-only with bounded thread context. A new comment on an old post remains eligible if the thread can be verified from delivered updates or saved state. Private prompts, media, transcripts, notes, and reminders stay separate from public replies and review cases. Private topics receive their own replies and have separate conversation history. The default window uses up to ten preceding conversation messages per topic.
 
 ## Public answer scope
 

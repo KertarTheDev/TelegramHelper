@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 Envoyez une question, une photo et un message vocal. Confirmez un rappel de test, redémarrez Helper et vérifiez sa réception. Utilisez `/remind task and date/time` si vous devez préciser les détails et `/reminders` pour afficher ou annuler les rappels.
 
+## Activer les sujets et l’historique privés
+
+Activez les sujets privés dans BotFather et autorisez les utilisateurs à en créer si l’option existe. Créez un sujet dans la discussion du bot et envoyez-y `/help` pour vérifier que la réponse reste dans ce sujet. Les identifiants du propriétaire sont contrôlés dans tous les sujets. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+Dans `$HELPER_HOME/config.toml`, réglez `private_history_messages = 10`. La valeur va de 0 à 30. La valeur 0 désactive l’historique. Helper utilise jusqu’à ce nombre de messages antérieurs du même sujet, dont les textes, transcriptions et réponses substantielles dont Telegram a confirmé la remise. L’historique commence avec les nouveaux messages traités et expire au bout de sept jours. Les commandes, alertes spontanées et notifications de rappel en sont exclues. La discussion principale a son propre historique. Les rappels confirmés reviennent au sujet d’origine et les alertes spontanées de modération vont dans la discussion principale.
+
 ## Activer la discussion publique
 
 1. Arrêtez Helper et exécutez `docker compose run --rm --no-deps helper discover public`. Publiez le code dans le canal de test. Cette commande consomme les mises à jour pendant la recherche du code. Utilisez-la avant la surveillance habituelle et limitez la durée de l’arrêt.
 2. Vérifiez et renseignez les identifiants du canal et du groupe. Activez `public_enabled = true`, relancez `doctor` et démarrez le service. Testez les commentaires ordinaires, les réponses imbriquées, l’approbation par le seul propriétaire, les citations et les alertes privées dans le groupe de test.
-3. Informez les participants du traitement automatisé. Utilisez `/pause` et `/resume` pour gérer la publication, `/review` pour les brouillons et signalements et `/status` pour les incidents de traitement ou d’envoi. La modération se poursuit pendant la pause.
+3. Informez les participants du traitement automatisé. Utilisez `/pause` et `/resume` pour gérer la publication, `/review` pour les brouillons et signalements et `/status` pour les incidents de traitement ou d’envoi. La modération se poursuit pendant la pause. La discussion privée du propriétaire reste accessible. Les réponses déjà approuvées attendent la reprise, sauf si elles expirent ou si le fil d’origine est modifié.
 
 ## Récupération et maintenance
 

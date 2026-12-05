@@ -25,6 +25,7 @@ struct Config {
     private_cents: i64,
     public_cents: i64,
     classification_cents: i64,
+    private_history_messages: i64,
     intent_model: String,
     context_model: String,
     research_model: String,
@@ -48,6 +49,7 @@ impl Default for Config {
             private_cents: 1500,
             public_cents: 700,
             classification_cents: 300,
+            private_history_messages: 10,
             intent_model: "gpt-6-luna".into(),
             context_model: "gpt-6-luna".into(),
             research_model: "gpt-6.1-terra".into(),
@@ -61,6 +63,9 @@ impl Default for Config {
 }
 impl Config {
     fn validate(&self) -> Result<()> {
+        if !(0..=30).contains(&self.private_history_messages) {
+            return Err("private_history_messages must be between 0 and 30".into());
+        }
         let caps = [
             self.private_cents,
             self.public_cents,

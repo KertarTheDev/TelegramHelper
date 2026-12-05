@@ -3,7 +3,10 @@ use crate::{
     api::{Api, Failure},
     model::{Bucket, Mode, Model, cited, output, schema, search_text},
     nonce, now,
-    store::{Job, Store, dm, send, verified_root},
+    store::{
+        Job, JobLane, OwnerCommand, Store, dm, dm_payload, remember, remember_delivery, send,
+        send_conversation, verified_root,
+    },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
@@ -94,36 +97,15 @@ pub async fn run(api: Api, cfg: Config, db: Store) -> Result<()> {
         }
     }
     db.purge()?;
-    let last: Option<i64> = db
-        .conn()?
-        .query_row(
-            "SELECT value FROM settings WHERE key='poll_healthy'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if last.is_some_and(|t| now() - t >= 86400) {
-        dm(
-            &db.conn()?,
-            &cfg,
-            &format!("gap-{}", last.unwrap_or_default()),
-            1,
-            "Helper was offline long enough for Telegram to expire some queued updates.",
-        )?;
-    }
-    let model = Model {
-        api: &api,
-        cfg: &cfg,
-        db: &db,
-    };
+    let model = Model::new(&api, &cfg, &db);
     eprintln!("Helper started");
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result=poll(&api,&cfg,&db)=>result,
-        result=worker(&model,0)=>result,
-        result=worker(&model,1)=>result,
-        result=worker(&model,2)=>result,
+        result=worker(&model,JobLane::OwnerRequest)=>result,
+        result=worker(&model,JobLane::PublicComment)=>result,
+        result=worker(&model,JobLane::OwnerControl)=>result,
         result=dispatch(&api,&cfg,&db)=>result,
         _=tokio::signal::ctrl_c()=>Ok(()),
         _=term.recv()=>Ok(()),
@@ -137,7 +119,7 @@ async fn poll(api: &Api, c: &Config, db: &Store) -> Result<()> {
         match api.tg("getUpdates", payload).await {
             Ok(items) => {
                 db.ingest(c, items.as_array().ok_or("invalid getUpdates array")?)?;
-                db.conn()?.execute("INSERT INTO settings VALUES('poll_healthy',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[now()])?;
+                db.record_poll_success(c, now())?;
                 retries = 0;
             }
             Err(err) => {
@@ -158,16 +140,18 @@ async fn poll(api: &Api, c: &Config, db: &Store) -> Result<()> {
         }
     }
 }
-async fn worker(model: &Model<'_>, lane: i64) -> Result<()> {
+async fn worker(model: &Model<'_>, lane: JobLane) -> Result<()> {
     loop {
         let Some(job) = model.db.job(lane)? else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let result = if lane == 0 {
-            private(model, &job).await
-        } else {
-            public(model, &job).await
+        let job_model = Model::new(model.api, model.cfg, model.db);
+        let model = &job_model;
+        let result = match lane {
+            JobLane::OwnerRequest => private(model, &job).await,
+            JobLane::OwnerControl => owner_control(model, &job).await,
+            JobLane::PublicComment => public(model, &job).await,
         };
         if let Err(err) = &result {
             let code = err
@@ -175,13 +159,13 @@ async fn worker(model: &Model<'_>, lane: i64) -> Result<()> {
                 .map_or("processing unavailable", |f| f.code);
             eprintln!("job {} failed ({code})", job.id);
             let db = model.db.conn()?;
-            if lane != 1 {
-                dm(
-                    &db,
-                    model.cfg,
+            if !matches!(lane, JobLane::PublicComment) {
+                render_dm(
+                    model,
+                    &job,
                     &format!("job-error-{}", job.id),
-                    2,
                     "I couldn’t complete that request. Check /status and try again if appropriate.",
+                    vec![],
                 )?;
             } else if err.to_string() != "API allocation unavailable" {
                 dm(
@@ -199,13 +183,112 @@ async fn worker(model: &Model<'_>, lane: i64) -> Result<()> {
 fn short(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
-fn reply(text: &str, c: &Config) -> Value {
-    json!({"chat_id":c.owner_chat_id,"text":text,"link_preview_options":{"is_disabled":true}})
-}
-fn render_dm(model: &Model<'_>, key: &str, text: &str, entities: Vec<Value>) -> Result<()> {
-    let mut body = reply(text, model.cfg);
+fn dm_with_entities(m: &Model<'_>, topic: i64, text: &str, entities: Vec<Value>) -> Value {
+    let mut body = dm_payload(m.cfg, topic, text);
     body["entities"] = json!(entities);
-    send(&model.db.conn()?, key, 2, &body)
+    attach_credit_estimate(m, &mut body);
+    body
+}
+fn attach_credit_estimate(m: &Model<'_>, body: &mut Value) {
+    let estimate = m.take_estimate();
+    body["helper_credit_estimate"] =
+        json!({"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete});
+}
+fn decorate_private_delivery(body: &mut Value) {
+    let Some(payload) = body.as_object_mut() else {
+        return;
+    };
+    let estimate = payload
+        .remove("helper_credit_estimate")
+        .unwrap_or(Value::Null);
+    let micros = estimate["nanodollars"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(0)
+        .saturating_add(999)
+        / 1000;
+    let incomplete = estimate["incomplete"].as_bool().unwrap_or(false);
+    let footer = if incomplete && micros == 0 {
+        "\n\nOpenAI credit estimate unavailable.".to_owned()
+    } else {
+        let dollars = micros / 1_000_000;
+        let fraction = micros % 1_000_000;
+        let amount = if micros == 0 {
+            "0.00".into()
+        } else {
+            format!("{dollars}.{fraction:06}")
+        };
+        let qualifier = if incomplete {
+            " (reported usage only)"
+        } else {
+            ""
+        };
+        format!("\n\nEstimated OpenAI credits used: US${amount}{qualifier}")
+    };
+    let Some(text) = payload.get("text").and_then(Value::as_str) else {
+        return;
+    };
+    // Keep room for the footer without changing offsets for the original text.
+    let mut remaining = 4096 - footer.len();
+    let trimmed: String = text
+        .chars()
+        .take_while(|ch| {
+            if ch.len_utf16() > remaining {
+                return false;
+            }
+            remaining -= ch.len_utf16();
+            true
+        })
+        .collect();
+    let length = trimmed.encode_utf16().count() as u64;
+    if let Some(entities) = payload.get_mut("entities").and_then(Value::as_array_mut) {
+        entities.retain(|e| {
+            e["offset"]
+                .as_u64()
+                .zip(e["length"].as_u64())
+                .is_some_and(|(offset, n)| offset.saturating_add(n) <= length)
+        });
+    }
+    payload.insert("text".into(), json!(trimmed + &footer));
+}
+fn render_dm(m: &Model<'_>, j: &Job, key: &str, text: &str, entities: Vec<Value>) -> Result<()> {
+    send(
+        &m.db.conn()?,
+        key,
+        2,
+        &dm_with_entities(m, j.owner_topic(), text, entities),
+    )
+}
+fn conversation_reply(
+    m: &Model<'_>,
+    j: &Job,
+    key: &str,
+    text: &str,
+    entities: Vec<Value>,
+) -> Result<()> {
+    let body = dm_with_entities(m, j.owner_topic(), text, entities);
+    send_conversation(
+        &m.db.conn()?,
+        key,
+        &body,
+        m.cfg.private_history_messages > 0,
+    )
+}
+fn private_input(m: &Model<'_>, j: &Job, current: &str) -> Result<Value> {
+    Ok(json!({"previous_messages":m.db.private_history(m.cfg,j)?,"current_request":current}))
+}
+fn remember_owner(m: &Model<'_>, j: &Job, text: &str) -> Result<()> {
+    if m.cfg.private_history_messages > 0 {
+        remember(
+            &m.db.conn()?,
+            j.chat,
+            j.owner_topic(),
+            j.message,
+            "user",
+            text,
+        )?;
+    }
+    Ok(())
 }
 fn plain(result: &Value) -> Result<&str> {
     output(result)?["text"]
@@ -213,10 +296,37 @@ fn plain(result: &Value) -> Result<&str> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "empty response".into())
 }
-async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
+async fn owner_control(m: &Model<'_>, j: &Job) -> Result<()> {
     if !j.event["callback_query"].is_null() {
         return callback(m, j).await;
     }
+    let text = j.event["message"]["text"].as_str().unwrap_or("");
+    let key = format!("dm-{}-{}", j.chat, j.message);
+    match OwnerCommand::parse(text).ok_or("unrecognized owner control")? {
+        OwnerCommand::Help => render_dm(
+            m,
+            j,
+            &key,
+            "Send me a question, photo, or voice message. Commands: /status, /review, /reminders, /pause, /resume.",
+            vec![],
+        ),
+        OwnerCommand::Status => status(m, j, &key),
+        OwnerCommand::Review => review(m, j, &key),
+        OwnerCommand::Reminders => reminders(m, j, &key),
+        command @ (OwnerCommand::Pause | OwnerCommand::Resume) => {
+            let pause = matches!(command, OwnerCommand::Pause);
+            m.db.conn()?.execute("INSERT INTO settings VALUES('paused',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [i64::from(pause)])?;
+            let text = if pause {
+                "Public publishing is paused."
+            } else {
+                "Public publishing resumed."
+            };
+            render_dm(m, j, &key, text, vec![])
+        }
+    }
+}
+
+async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
     let c = m.cfg;
     let msg = &j.event["message"];
     let text = msg["text"].as_str().unwrap_or("");
@@ -224,31 +334,9 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
     if text.starts_with("/setup ") {
         return Ok(());
     }
-    let static_reply = match text {
-        "/start" | "/help" => Some(
-            "Send me a question, photo, or voice message. Commands: /status, /review, /reminders, /pause, /resume.",
-        ),
-        "/pause" | "/resume" => {
-            m.db.conn()?.execute("INSERT INTO settings VALUES('paused',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[i64::from(text=="/pause")])?;
-            Some(if text == "/pause" {
-                "Public publishing is paused."
-            } else {
-                "Public publishing resumed."
-            })
-        }
-        _ => None,
-    };
-    if let Some(answer) = static_reply {
-        return render_dm(m, &key, answer, vec![]);
-    }
-    if text == "/status" {
-        return status(m, &key);
-    }
-    if text == "/review" {
-        return review(m, &key);
-    }
-    if text == "/reminders" {
-        return reminders(m, &key);
+    // Honor commands from older builds that already queued them on this lane.
+    if OwnerCommand::parse(text).is_some() {
+        return owner_control(m, j).await;
     }
     if let Some(photos) = msg["photo"].as_array() {
         let id = photos
@@ -260,8 +348,17 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
         if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
             return Err("photo is not a supported JPEG".into());
         }
-        let image = json!([{"role":"user","content":[{"type":"input_text","text":short(msg["caption"].as_str().unwrap_or("Identify what is pictured."),1000)},{"type":"input_image","detail":"low","image_url":format!("data:image/jpeg;base64,{}",STANDARD.encode(bytes))}]}]);
-        let answer=m.request(Bucket::Private,&c.vision_model,&format!("{UNTRUSTED} Describe visible evidence and distinguish tentative identifications. If search would be useful, suggest a short non-personal object description in a line beginning SEARCH:."),image,Mode::Image).await?;
+        let caption = short(
+            msg["caption"]
+                .as_str()
+                .unwrap_or("Identify what is pictured."),
+            1000,
+        );
+        remember_owner(m, j, &format!("[Photo] {caption}"))?;
+        let input = private_input(m, j, &caption)?.to_string();
+        let text_bytes = input.len();
+        let image = json!([{"role":"user","content":[{"type":"input_text","text":input},{"type":"input_image","detail":"low","image_url":format!("data:image/jpeg;base64,{}",STANDARD.encode(bytes))}]}]);
+        let answer=m.request(Bucket::Private,&c.vision_model,&format!("{UNTRUSTED} Describe visible evidence and distinguish tentative identifications. If search would be useful, suggest a short non-personal object description in a line beginning SEARCH:."),image,Mode::Image{text_bytes}).await?;
         let content = plain(&answer)?;
         if let Some(query) = content
             .lines()
@@ -277,9 +374,9 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
                 )
                 .await?;
             let (text, entities) = cited(&res)?;
-            return render_dm(m, &key, &text, entities);
+            return conversation_reply(m, j, &key, &text, entities);
         }
-        return render_dm(m, &key, &short(content, 2000), vec![]);
+        return conversation_reply(m, j, &key, &short(content, 2000), vec![]);
     }
     if !msg["voice"].is_null() {
         let v = &msg["voice"];
@@ -298,9 +395,11 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
             return Err("voice recording is not OGG".into());
         }
         let transcript = m.transcription(bytes, seconds).await?;
+        remember_owner(m, j, &transcript)?;
         for (i, part) in chunks(&transcript, 1600).into_iter().enumerate() {
             render_dm(
                 m,
+                j,
                 &format!("{key}-transcript-{i}"),
                 &format!("Transcript\n{part}"),
                 vec![],
@@ -314,28 +413,49 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
     if text.trim().is_empty() {
         return Ok(());
     }
-    let route=m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Determine whether the owner's request explicitly asks for research or depends on current facts."),
-        json!(short(text,4000)),Mode::Schema(schema(json!({"search":{"type":"boolean"}}),&["search"]))).await?;
+    let current = short(text, 4000);
+    remember_owner(m, j, &current)?;
+    let input = private_input(m, j, &current)?;
+    let route=m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Decide if the current request explicitly calls for research or depends on current facts. Use prior messages only to resolve references. For search, write a standalone query in the owner's language with only public facts needed to answer. Omit private names, contact information, links supplied by the owner, and any unrelated history."),
+        input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]}}),&["search","query"]))).await?;
     let decision: Value = serde_json::from_str(plain(&route)?)?;
     let search = decision["search"]
         .as_bool()
         .ok_or("invalid private route")?;
-    let answer=m.request(Bucket::Private,&c.private_model,&format!("{UNTRUSTED} Answer the owner clearly in their language. If you cannot verify a current fact, say so."),
-        json!(if search {search_text(text)} else {short(text,4000)}),if search {Mode::Search}else{Mode::Text}).await?;
+    let (input, mode) = if search {
+        let query = decision["query"]
+            .as_str()
+            .filter(|query| !query.trim().is_empty());
+        let Some(query) = query else {
+            return render_dm(
+                m,
+                j,
+                &key,
+                "I need a clearer question before I can search.",
+                vec![],
+            );
+        };
+        (json!(search_text(query)), Mode::Search)
+    } else {
+        (input, Mode::Text)
+    };
+    let answer=m.request(Bucket::Private,&c.private_model,&format!("{UNTRUSTED} Answer the current request in the owner's language. Use prior same-topic messages only as context when provided. If you cannot verify a current fact, say so."),input,mode).await?;
     if search {
         match cited(&answer) {
-            Ok((text, entities)) => render_dm(m, &key, &text, entities),
+            Ok((text, entities)) => conversation_reply(m, j, &key, &text, entities),
             Err(_) => render_dm(
                 m,
+                j,
                 &key,
                 "I couldn’t verify the answer with usable web sources.",
                 vec![],
             ),
         }
     } else {
-        render_dm(m, &key, &short(plain(&answer)?, 2000), vec![])
+        conversation_reply(m, j, &key, &short(plain(&answer)?, 2000), vec![])
     }
 }
+
 fn chunks(text: &str, len: usize) -> Vec<String> {
     let mut result = Vec::new();
     let mut rest = text;
@@ -362,7 +482,7 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
         .unwrap_or_else(Utc::now);
     let local = sent.with_timezone(&c.timezone);
     let prompt = format!(
-        "{UNTRUSTED} Produce a concise note in the original language. Only propose a reminder if requested. Interpret relative dates from {local} in {}. Return a local YYYY-MM-DDTHH:MM wall time. If date, time or applicable zone is unclear or differs from the configured zone, leave local_time null and ask for clarification. Never guess.",
+        "{UNTRUSTED} Produce a concise note of the current request in the original language. Use prior same-topic messages only to resolve references. Only propose a reminder if the current request asks for one. Interpret relative dates from {local} in {}. Return a local YYYY-MM-DDTHH:MM wall time. If date, time or applicable zone is unclear or differs from the configured zone, leave local_time null and ask for clarification. Never guess.",
         c.timezone
     );
     let fields = json!({"note":{"type":"string"},"reminder":{"type":["string","null"]},"local_time":{"type":["string","null"]},"clarification":{"type":["string","null"]}});
@@ -371,7 +491,7 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
             Bucket::Private,
             &c.extract_model,
             &prompt,
-            json!(content),
+            private_input(m, j, content)?,
             Mode::Schema(schema(
                 fields,
                 &["note", "reminder", "local_time", "clarification"],
@@ -380,8 +500,9 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
         .await?;
     let extraction: Extract = serde_json::from_str(plain(&res)?)?;
     if !extraction.note.trim().is_empty() {
-        render_dm(
+        conversation_reply(
             m,
+            j,
             &format!("{key}-note"),
             &format!("Note\n{}", short(&extraction.note, 1500)),
             vec![],
@@ -398,6 +519,7 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
     else {
         return render_dm(
             m,
+            j,
             &format!("{key}-clarify"),
             &format!(
                 "{} Send /remind followed by the task, date, and time.",
@@ -412,6 +534,7 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
     if extraction.clarification.is_some() {
         return render_dm(
             m,
+            j,
             &format!("{key}-clarify"),
             "Please resend /remind with the task and a clear date and time in your configured time zone.",
             vec![],
@@ -422,18 +545,20 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
     let mut db = m.db.conn()?;
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO reminders(token,text,due,created) VALUES(?1,?2,?3,?4)",
-        params![token, task, due.timestamp(), now()],
+        "INSERT INTO reminders(token,text,due,created,topic) VALUES(?1,?2,?3,?4,?5)",
+        params![token, task, due.timestamp(), now(), j.owner_topic()],
     )?;
-    let mut body = reply(
+    let mut body = dm_payload(
+        c,
+        j.owner_topic(),
         &format!(
             "Confirm reminder\n{task}\n{} ({})",
             due.format("%Y-%m-%d %H:%M %:z"),
             c.timezone
         ),
-        c,
     );
     body["reply_markup"] = buttons(&[("Confirm", "confirm"), ("Cancel", "cancel")], &token);
+    attach_credit_estimate(m, &mut body);
     send(&tx, &format!("{key}-reminder"), 2, &body)?;
     tx.commit()?;
     Ok(())
@@ -508,7 +633,7 @@ fn apply_callback(m: &Model<'_>, action: &str, token: &str) -> Result<&'static s
     tx.commit()?;
     Ok(result)
 }
-fn status(m: &Model<'_>, key: &str) -> Result<()> {
+fn status(m: &Model<'_>, j: &Job, key: &str) -> Result<()> {
     let db = m.db.conn()?;
     let (pending,flags,failed,uncertain,paused):(i64,i64,i64,i64,bool)=db.query_row(
         "SELECT (SELECT count(*) FROM drafts WHERE status='pending' AND expires>unixepoch()),(SELECT count(*) FROM cases WHERE status='open'),(SELECT count(*) FROM jobs WHERE status='failed'),(SELECT count(*) FROM outbound WHERE status='uncertain'),EXISTS(SELECT 1 FROM settings WHERE key='paused' AND value=1)",[],
@@ -535,9 +660,9 @@ fn status(m: &Model<'_>, key: &str) -> Result<()> {
         let (id, reference) = row?;
         text.push_str(&format!("\nReview delivery {id} ({reference})"));
     }
-    render_dm(m, key, &text, vec![])
+    render_dm(m, j, key, &text, vec![])
 }
-fn reminders(m: &Model<'_>, key: &str) -> Result<()> {
+fn reminders(m: &Model<'_>, j: &Job, key: &str) -> Result<()> {
     let db = m.db.conn()?;
     let mut stmt = db.prepare(
         "SELECT token,text,due FROM reminders WHERE status='scheduled' ORDER BY due LIMIT 8",
@@ -566,7 +691,7 @@ fn reminders(m: &Model<'_>, key: &str) -> Result<()> {
     if keyboard.is_empty() {
         text.push_str("\nNone");
     }
-    let mut body = reply(&text, m.cfg);
+    let mut body = dm_payload(m.cfg, j.owner_topic(), &text);
     body["reply_markup"] = json!({"inline_keyboard":keyboard});
     send(&db, key, 2, &body)
 }
@@ -729,6 +854,7 @@ async fn public(m: &Model<'_>, j: &Job) -> Result<()> {
     let mut preview = body;
     preview["chat_id"] = json!(c.owner_chat_id);
     preview["reply_markup"] = buttons(&[("Approve", "approve"), ("Reject", "reject")], &token);
+    attach_credit_estimate(m, &mut preview);
     send(&tx, &format!("draft:{token}"), 2, &preview)?;
     tx.commit()?;
     Ok(())
@@ -792,11 +918,13 @@ fn report(m: &Model<'_>, j: &Job, fingerprint: &str, reason: Reason) -> Result<(
         "INSERT INTO cases(token,chat,message,reason,excerpt,created) VALUES(?1,?2,?3,?4,?5,?6)",
         params![token, j.chat, j.message, label, excerpt, now()],
     )?;
-    let mut body = reply(
-        &format!("Flagged comment · {label}\n{}\n{excerpt}", comment_link(j)),
+    let mut body = dm_payload(
         m.cfg,
+        0,
+        &format!("Flagged comment · {label}\n{}\n{excerpt}", comment_link(j)),
     );
     body["reply_markup"] = buttons(&[("Dismiss", "dismiss")], &token);
+    attach_credit_estimate(m, &mut body);
     send(
         &tx,
         &format!("flag:{}:{}:{fingerprint}", j.chat, j.message),
@@ -810,28 +938,28 @@ fn queue_reminders(db: &Store, c: &Config) -> Result<()> {
     let mut conn = db.conn()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let due = {
-        let mut stmt=tx.prepare("SELECT token,text,due FROM reminders WHERE status='scheduled' AND due<=?1 ORDER BY due LIMIT 20")?;
+        let mut stmt=tx.prepare("SELECT token,text,due,topic FROM reminders WHERE status='scheduled' AND due<=?1 ORDER BY due LIMIT 20")?;
         stmt.query_map([now()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (token, task, time) in due {
+    for (token, task, time, topic) in due {
         let label = if time < now() - 60 {
             "Overdue reminder"
         } else {
             "Reminder"
         };
-        dm(
+        send(
             &tx,
-            c,
             &format!("reminder:{token}"),
             1,
-            &format!("{label}\n{task}"),
+            &dm_payload(c, topic, &format!("{label}\n{task}")),
         )?;
     }
     tx.commit()?;
@@ -845,7 +973,7 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
             last_purge = now();
         }
         queue_reminders(db, c)?;
-        let Some(item) = db.next_outbound()? else {
+        let Some(mut item) = db.next_outbound()? else {
             tokio::time::sleep(Duration::from_millis(350)).await;
             continue;
         };
@@ -855,11 +983,23 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
                     r.get(0)
                 })?;
         if key.starts_with("reply:") {
+            let paused: bool = db.conn()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key='paused' AND value=1)",
+                [],
+                |r| r.get(0),
+            )?;
+            if paused {
+                db.conn()?.execute(
+                    "UPDATE outbound SET status='queued', attempts=attempts-1 WHERE id=?1",
+                    [item.id],
+                )?;
+                continue;
+            }
             let chat = item.body["chat_id"].as_i64().unwrap_or(0);
             let msg = item.body["reply_parameters"]["message_id"]
                 .as_i64()
                 .unwrap_or(0);
-            let approved:bool=db.conn()?.query_row("SELECT EXISTS(SELECT 1 FROM drafts d JOIN comments c ON c.chat=d.chat AND c.message=d.message AND c.fingerprint=d.fingerprint WHERE d.chat=?1 AND d.message=?2 AND d.status='approved' AND d.expires>?3 AND NOT EXISTS(SELECT 1 FROM settings WHERE key='paused' AND value=1))",params![chat,msg,now()],|r|r.get(0))?;
+            let approved:bool=db.conn()?.query_row("SELECT EXISTS(SELECT 1 FROM drafts d JOIN comments c ON c.chat=d.chat AND c.message=d.message AND c.fingerprint=d.fingerprint WHERE d.chat=?1 AND d.message=?2 AND d.status='approved' AND d.expires>?3)",params![chat,msg,now()],|r|r.get(0))?;
             if !approved || !c.public_enabled || chat != c.discussion_id {
                 db.conn()?.execute(
                     "UPDATE outbound SET status='cancelled' WHERE id=?1",
@@ -888,6 +1028,9 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
                 continue;
             }
         }
+        if item.body["chat_id"] == c.owner_chat_id {
+            decorate_private_delivery(&mut item.body);
+        }
         let result = api.tg(&item.method, item.body).await;
         let (status, sent, delay) = match result {
             Ok(answer) => match answer["message_id"].as_i64() {
@@ -909,6 +1052,9 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
                 "UPDATE outbound SET status=?2,sent_id=?3,due=?4 WHERE id=?1",
                 params![item.id, status, sent, now() + delay],
             )?;
+            if let Some(message) = sent {
+                remember_delivery(&tx, c, item.id, message)?;
+            }
             if let Some(token) = reminder {
                 tx.execute(
                     "UPDATE reminders SET status=?2 WHERE token=?1",
@@ -936,7 +1082,7 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
     }
 }
 
-fn review(m: &Model<'_>, key: &str) -> Result<()> {
+fn review(m: &Model<'_>, j: &Job, key: &str) -> Result<()> {
     let db = m.db.conn()?;
     let mut drafts = db.prepare("SELECT token,chat,message,body FROM drafts WHERE status='pending' AND expires>unixepoch() ORDER BY created DESC LIMIT 5")?;
     let mut flags = db.prepare("SELECT token,chat,message,reason FROM cases WHERE status='open' ORDER BY created DESC LIMIT 5")?;
@@ -952,13 +1098,19 @@ fn review(m: &Model<'_>, key: &str) -> Result<()> {
         let (token, chat, message, stored) = row?;
         let mut body: Value = serde_json::from_str(&stored)?;
         body["chat_id"] = json!(m.cfg.owner_chat_id);
+        if j.owner_topic() > 0 {
+            body["message_thread_id"] = json!(j.owner_topic());
+        }
         body["reply_markup"] = buttons(&[("Approve", "approve"), ("Reject", "reject")], &token);
-        dm(
+        send(
             &db,
-            m.cfg,
             &format!("{key}-target-{token}"),
             2,
-            &format!("Draft · {}", message_link(chat, message)),
+            &dm_payload(
+                m.cfg,
+                j.owner_topic(),
+                &format!("Draft · {}", message_link(chat, message)),
+            ),
         )?;
         send(&db, &format!("{key}-draft-{token}"), 2, &body)?;
         count += 1;
@@ -972,19 +1124,25 @@ fn review(m: &Model<'_>, key: &str) -> Result<()> {
         ))
     })? {
         let (token, chat, message, reason) = row?;
-        let mut body = reply(
+        let mut body = dm_payload(
+            m.cfg,
+            j.owner_topic(),
             &format!(
                 "Flagged comment · {reason}\n{}",
                 message_link(chat, message)
             ),
-            m.cfg,
         );
         body["reply_markup"] = buttons(&[("Dismiss", "dismiss")], &token);
         send(&db, &format!("{key}-flag-{token}"), 2, &body)?;
         count += 1;
     }
     if count == 0 {
-        dm(&db, m.cfg, key, 2, "No pending drafts or open flags.")?;
+        send(
+            &db,
+            key,
+            2,
+            &dm_payload(m.cfg, j.owner_topic(), "No pending drafts or open flags."),
+        )?;
     }
     Ok(())
 }
@@ -1023,11 +1181,7 @@ mod tests {
             })
         }
         fn model(&self) -> Model<'_> {
-            Model {
-                db: &self.db,
-                cfg: &self.config,
-                api: &self.api,
-            }
+            Model::new(&self.api, &self.config, &self.db)
         }
     }
     impl Drop for Fixture {
@@ -1041,6 +1195,117 @@ mod tests {
     fn comment(id: i64, parent: Value, text: &str) -> Value {
         json!({"chat":{"id":-100200},"message_id":id,"from":{"id":202},"reply_to_message":parent,"text":text})
     }
+    #[tokio::test]
+    async fn owner_controls_and_callbacks_use_their_own_lane_without_spending() -> Result<()> {
+        let f = Fixture::new()?;
+        let reminder = nonce()?;
+        f.db.conn()?.execute(
+            "INSERT INTO reminders(token,text,due,created) VALUES(?1,'Test reminder',?2,?3)",
+            params![reminder, now() + 300, now()],
+        )?;
+        let commands = [
+            ("/start", "Send me a question"),
+            ("/help", "Send me a question"),
+            ("/status", "Public processing: true"),
+            ("/review", "No pending drafts or open flags."),
+            ("/reminders", "Scheduled reminders"),
+            ("/pause", "Public publishing is paused."),
+            ("/resume", "Public publishing resumed."),
+        ];
+        let mut updates: Vec<Value> = commands.iter().enumerate().map(|(i,(command,_))| {
+            json!({"update_id":i,"message":{"message_id":i+1,"message_thread_id":42,"chat":{"type":"private","id":101},"from":{"id":101},"text":command}})
+        }).collect();
+        updates.push(json!({"update_id":commands.len(),"callback_query":{"data":format!("confirm:{reminder}"),"from":{"id":101},"message":{"chat":{"id":101,"type":"private"}}}}));
+        f.db.ingest(&f.config, &updates)?;
+        assert!(f.db.job(JobLane::PublicComment)?.is_none());
+        assert!(f.db.job(JobLane::OwnerRequest)?.is_none());
+        let model = f.model();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                worker(&model, JobLane::OwnerControl)
+            )
+            .await
+            .is_err()
+        );
+        for (_, expected) in commands {
+            let response = f.db.next_outbound()?.ok_or("missing control reply")?;
+            assert_eq!(response.body["chat_id"], 101);
+            assert_eq!(response.body["message_thread_id"], 42);
+            assert!(
+                response.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(expected))
+            );
+        }
+        let db = f.db.conn()?;
+        let state: String = db.query_row(
+            "SELECT status FROM reminders WHERE token=?1",
+            [reminder],
+            |r| r.get(0),
+        )?;
+        assert_eq!(state, "scheduled");
+        let calls: i64 = db.query_row("SELECT count(*) FROM usage", [], |r| r.get(0))?;
+        assert_eq!(calls, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn paused_public_delivery_can_resume_and_expires_while_held() -> Result<()> {
+        let f = Fixture::new()?;
+        let db = f.db.conn()?;
+        db.execute("INSERT INTO settings VALUES('paused',1)", [])?;
+        let public_key = "reply:-100200:11";
+        send(
+            &db,
+            public_key,
+            3,
+            &json!({"chat_id":-100200,"text":"Approved reply"}),
+        )?;
+        dm(&db, &f.config, "owner-alert", 0, "Private alert")?;
+        let alert =
+            f.db.next_outbound()?
+                .ok_or("pause blocked private delivery")?;
+        assert_eq!(alert.body["chat_id"], 101);
+        assert!(f.db.next_outbound()?.is_none());
+        db.execute("UPDATE settings SET value=0 WHERE key='paused'", [])?;
+        let first =
+            f.db.next_outbound()?
+                .ok_or("resume lost the approved reply")?;
+        assert_eq!(first.attempts, 1);
+        db.execute(
+            "UPDATE outbound SET status='queued' WHERE id=?1",
+            [first.id],
+        )?;
+        db.execute("UPDATE settings SET value=1 WHERE key='paused'", [])?;
+        db.execute("INSERT INTO drafts(token,chat,message,root,fingerprint,sender,day,body,created,expires,status) VALUES('expired',-100200,11,10,'old',202,'today','old',?1,?2,'approved')",params![now()-100,now()-1])?;
+        f.db.purge()?;
+        db.execute("UPDATE settings SET value=0 WHERE key='paused'", [])?;
+        assert!(f.db.next_outbound()?.is_none());
+        let status: String =
+            db.query_row("SELECT status FROM drafts WHERE token='expired'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(status, "expired");
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_polling_alerts_the_owner_once_after_a_long_gap() -> Result<()> {
+        let f = Fixture::new()?;
+        let first = now() - 90000;
+        f.db.record_poll_success(&f.config, first)?;
+        f.db.record_poll_success(&f.config, first + 10)?;
+        assert!(f.db.next_outbound()?.is_none());
+        f.db.record_poll_success(&f.config, now())?;
+        f.db.record_poll_success(&f.config, now())?;
+        let alert = f.db.next_outbound()?.ok_or("missing outage alert")?;
+        assert_eq!(alert.body["chat_id"], 101);
+        assert!(alert.body["text"].as_str().unwrap().contains("expire"));
+        assert!(f.db.next_outbound()?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn poller_ignores_unauthorized_updates_and_resolves_nested_replies() -> Result<()> {
         let f = Fixture::new()?;
@@ -1054,13 +1319,13 @@ mod tests {
         f.db.ingest(&f.config, &items)?;
         f.db.ingest(&f.config, &items)?;
         assert_eq!(f.db.cursor()?, Some(6));
-        assert!(f.db.job(0)?.is_none());
-        assert!(f.db.job(2)?.is_none());
+        assert!(f.db.job(JobLane::OwnerRequest)?.is_none());
+        assert!(f.db.job(JobLane::OwnerControl)?.is_none());
         for id in [11, 12] {
-            let job = f.db.job(1)?.unwrap();
+            let job = f.db.job(JobLane::PublicComment)?.unwrap();
             assert_eq!((job.message, job.root), (id, 10));
         }
-        assert!(f.db.job(1)?.is_none());
+        assert!(f.db.job(JobLane::PublicComment)?.is_none());
         Ok(())
     }
     #[test]
@@ -1107,7 +1372,7 @@ mod tests {
         let f = Fixture::new()?;
         let token = nonce()?;
         f.db.conn()?.execute(
-            "INSERT INTO reminders(token,text,due,created) VALUES(?1,'Task',?2,?3)",
+            "INSERT INTO reminders(token,text,due,created,topic) VALUES(?1,'Task',?2,?3,17)",
             params![token, now() + 10, now()],
         )?;
         queue_reminders(&f.db, &f.config)?;
@@ -1121,6 +1386,7 @@ mod tests {
         queue_reminders(&f.db, &f.config)?;
         let claimed = f.db.next_outbound()?.unwrap();
         assert_eq!(claimed.body["text"], "Overdue reminder\nTask");
+        assert_eq!(claimed.body["message_thread_id"], 17);
         let reopened = Store::new(f.dir.join("test.sqlite"))?;
         queue_reminders(&reopened, &f.config)?;
         assert!(reopened.next_outbound()?.is_none());
@@ -1142,22 +1408,55 @@ mod tests {
         assert!(resolve_time(&config, "2026-11-01T03:30").is_some());
     }
 
-    #[tokio::test]
-    async fn contextual_public_answer_waits_for_owner_without_web_search() -> Result<()> {
+    #[test]
+    fn private_delivery_formats_costs_without_leaking_metadata_or_breaking_citations() {
+        let mut body = json!({
+            "text":"🙂Citation",
+            "entities":[{"type":"text_link","offset":2,"length":8,"url":"https://example.com"}],
+            "message_thread_id":12,
+            "helper_credit_estimate":{"nanodollars": 321_500, "incomplete":false}
+        });
+        let entities = body["entities"].clone();
+        decorate_private_delivery(&mut body);
+        assert_eq!(
+            body["text"],
+            "🙂Citation\n\nEstimated OpenAI credits used: US$0.000322"
+        );
+        assert_eq!(body["entities"], entities);
+        assert_eq!(body["message_thread_id"], 12);
+        assert!(
+            !body
+                .as_object()
+                .unwrap()
+                .contains_key("helper_credit_estimate")
+        );
+        let mut builtin = json!({"text":"Scheduled reminder"});
+        decorate_private_delivery(&mut builtin);
+        assert!(builtin["text"].as_str().unwrap().ends_with("US$0.00"));
+        let mut unknown = json!({"text":"Provider error","helper_credit_estimate":{"nanodollars":0,"incomplete":true}});
+        decorate_private_delivery(&mut unknown);
+        assert!(
+            unknown["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("OpenAI credit estimate unavailable.")
+        );
+        let mut long = json!({"text":"🙂".repeat(2048)});
+        decorate_private_delivery(&mut long);
+        assert!(long["text"].as_str().unwrap().encode_utf16().count() <= 4096);
+    }
+
+    fn mock_openai<const N: usize>(
+        api: &mut Api,
+        outputs: [Value; N],
+        inspect: impl Fn(usize, &str, &Value) + Send + 'static,
+    ) -> Result<std::thread::JoinHandle<()>> {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
         };
-        let mut f = Fixture::new()?;
         let socket = TcpListener::bind("127.0.0.1:0")?;
-        f.api
-            .use_mock_openai(format!("http://{}", socket.local_addr()?));
-        let outputs = [
-            json!({"results":[{"flagged":false}]}),
-            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"outcome\":\"context\",\"reason\":\"none\"}"}]}]}),
-            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"The post explains it."}]}]}),
-            json!({"results":[{"flagged":false}]}),
-        ];
+        api.use_mock_openai(format!("http://{}", socket.local_addr()?));
         let server = std::thread::spawn(move || {
             for (index, value) in outputs.into_iter().enumerate() {
                 let (mut stream, _) = socket.accept().unwrap();
@@ -1182,13 +1481,7 @@ mod tests {
                 let mut body = vec![0; bytes];
                 reader.read_exact(&mut body).unwrap();
                 let body: Value = serde_json::from_slice(&body).unwrap();
-                if index == 1 || index == 2 {
-                    assert!(request.starts_with("POST /responses "));
-                    assert!(body["tools"].is_null());
-                    assert_eq!(body["store"], false);
-                } else {
-                    assert!(request.starts_with("POST /moderations "));
-                }
+                inspect(index, &request, &body);
                 let response = value.to_string();
                 write!(
                     stream,
@@ -1198,11 +1491,159 @@ mod tests {
                 .unwrap();
             }
         });
+        Ok(server)
+    }
+
+    #[tokio::test]
+    async fn private_reply_uses_bounded_same_topic_context_and_returns_to_that_topic() -> Result<()>
+    {
+        let mut f = Fixture::new()?;
+        f.config.private_history_messages = 2;
+        let db = f.db.conn()?;
+        remember(&db, 101, 7, 2, "user", "Outside the configured window")?;
+        remember(&db, 101, 7, 3, "user", "The model is a solar calculator")?;
+        send_conversation(
+            &db,
+            "older-reply",
+            &dm_payload(&f.config, 7, "It has two modes"),
+            true,
+        )?;
+        let older = f.db.next_outbound()?.unwrap();
+        remember_delivery(&db, &f.config, older.id, 4)?;
+        db.execute("UPDATE outbound SET status='sent' WHERE id=?1", [older.id])?;
+        remember_delivery(&db, &f.config, older.id, 5)?;
+        remember(&db, 101, 9, 6, "user", "Other topic secret")?;
+        remember(&db, 203, 7, 7, "user", "Other chat secret")?;
+        remember(&db, 101, 0, 8, "user", "Main chat secret")?;
+        remember(&db, 101, 7, 15, "user", "Future message")?;
+        let outputs = [
+            json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"search\":false,\"query\":null}"}]}]}),
+            json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":10},"output":[{"type":"message","content":[{"type":"output_text","text":"Use the second mode."}]}]}),
+        ];
+        let server = mock_openai(&mut f.api, outputs, |_, request, body| {
+            assert!(request.starts_with("POST /responses "));
+            assert!(body["tools"].is_null());
+            let context: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+            assert_eq!(context["current_request"], "Which mode should I use?");
+            assert_eq!(
+                context["previous_messages"],
+                json!([
+                    {"role":"user","text":"The model is a solar calculator"},
+                    {"role":"assistant","text":"It has two modes"},
+                ])
+            );
+        })?;
+        f.db.ingest(&f.config,&[json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"Which mode should I use?"}})])?;
+        let job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        let model = f.model();
+        private(&model, &job).await?;
+        server.join().unwrap();
+        let mut response = f.db.next_outbound()?.unwrap();
+        assert_eq!(response.body["chat_id"], 101);
+        assert_eq!(response.body["message_thread_id"], 7);
+        assert_eq!(response.body["text"], "Use the second mode.");
+        decorate_private_delivery(&mut response.body);
+        assert!(
+            response.body["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("US$0.000320")
+        );
+        assert_eq!(model.take_estimate().nanodollars, 0);
+        f.config.private_history_messages = 0;
+        assert!(f.db.private_history(&f.config, &job)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_research_uses_a_redacted_query_without_sending_topic_history_to_search()
+    -> Result<()> {
+        let mut f = Fixture::new()?;
+        remember(
+            &f.db.conn()?,
+            101,
+            7,
+            3,
+            "user",
+            "Riverside Museum; private detail",
+        )?;
+        let outputs = [
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"search\":true,\"query\":\"Riverside Museum opening times private@example.com\"}"}]}]}),
+            json!({"status":"completed","output":[{"type":"web_search_call","status":"completed"},{"type":"message","content":[{"type":"output_text","text":"Opening times","annotations":[{"type":"url_citation","start_index":0,"end_index":13,"url":"https://example.com"}]}]}]}),
+        ];
+        let server = mock_openai(&mut f.api, outputs, |index, _, body| {
+            let input = body["input"].as_str().unwrap();
+            if index == 0 {
+                assert!(body["tools"].is_null());
+                assert!(input.contains("Riverside Museum; private detail"));
+            } else {
+                assert_eq!(body["tools"][0]["type"], "web_search");
+                assert_eq!(input, "Riverside Museum opening times [redacted]");
+            }
+        })?;
+        f.db.ingest(&f.config,&[json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"When is it open?"}})])?;
+        let job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model(), &job).await?;
+        server.join().unwrap();
+        let response = f.db.next_outbound()?.unwrap();
+        assert_eq!(response.body["message_thread_id"], 7);
+        assert_eq!(response.body["entities"][0]["url"], "https://example.com/");
+        Ok(())
+    }
+
+    #[test]
+    fn private_topic_migration_preserves_preexisting_reminders_and_outbound_messages() -> Result<()>
+    {
+        let f = Fixture::new()?;
+        let legacy_path = f.dir.join("legacy.sqlite");
+        let legacy = rusqlite::Connection::open(&legacy_path)?;
+        legacy.execute_batch(include_str!("schema.sql"))?;
+        legacy.execute(
+            "INSERT INTO reminders(token,text,due,created,status) VALUES('old','Old reminder',?1,?2,'scheduled')",
+            params![now()-5,now()-10],
+        )?;
+        dm(&legacy, &f.config, "legacy", 0, "Existing DM")?;
+        drop(legacy);
+        let migrated = Store::new(legacy_path)?;
+        queue_reminders(&migrated, &f.config)?;
+        for expected in ["Existing DM", "Reminder\nOld reminder"] {
+            let item = migrated
+                .next_outbound()?
+                .ok_or("preexisting message was lost")?;
+            assert_eq!(item.body["text"], expected);
+            assert!(item.body["message_thread_id"].is_null());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contextual_public_answer_waits_for_owner_without_web_search() -> Result<()> {
+        let mut f = Fixture::new()?;
+        remember(&f.db.conn()?, 101, 7, 1, "user", "Private topic content")?;
+        let outputs = [
+            json!({"results":[{"flagged":false}]}),
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"outcome\":\"context\",\"reason\":\"none\"}"}]}]}),
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"The post explains it."}]}]}),
+            json!({"results":[{"flagged":false}]}),
+        ];
+        let server = mock_openai(&mut f.api, outputs, |index, request, body| {
+            if index == 1 || index == 2 {
+                assert!(request.starts_with("POST /responses "));
+                assert!(body["tools"].is_null());
+                assert_eq!(body["store"], false);
+                let input: Value = serde_json::from_str(body["input"].as_str().unwrap()).unwrap();
+                assert_eq!(input["comment"], "What does the post mean?");
+                assert!(input["previous_messages"].is_null());
+                assert!(!input.to_string().contains("Private topic content"));
+            } else {
+                assert!(request.starts_with("POST /moderations "));
+            }
+        })?;
         f.db.ingest(
             &f.config,
             &[json!({"update_id":1,"message":comment(11,root(),"What does the post mean?")})],
         )?;
-        let job = f.db.job(1)?.unwrap();
+        let job = f.db.job(JobLane::PublicComment)?.unwrap();
         public(&f.model(), &job).await?;
         server.join().unwrap();
         let db = f.db.conn()?;

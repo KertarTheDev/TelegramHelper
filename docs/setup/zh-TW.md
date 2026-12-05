@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 傳送文字問題、照片和語音訊息。確認測試提醒，重新啟動 Helper，然後在私人對話中確認送達。用 `/remind task and date/time` 補充資訊，用 `/reminders` 查看或取消待送出的提醒。
 
+## 啟用私人主題和歷史紀錄
+
+在 BotFather 啟用私人對話主題，若出現選項，可允許使用者建立主題。在機器人對話建立主題並傳送 `/help`，確認回覆留在同一主題。每個主題都會核對擁有者 ID。 [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+在 `$HELPER_HOME/config.toml` 設定 `private_history_messages = 10`。可填 0–30，0 會停用歷史紀錄。Helper 最多採用同一主題中指定數量的先前訊息，包括文字、語音逐字稿與 Telegram 確認送達的實質回覆。從新處理的訊息開始累積，七天後到期。指令、主動警示和排程提醒通知不計入。主對話有獨立的歷史紀錄。確認的提醒送回原主題，主動的內容管理警示則送往主對話。
+
 ## 啟用公開討論
 
 1. 停止 Helper 並執行 `docker compose run --rm --no-deps helper discover public`。將驗證碼作為測試頻道貼文發布。指令尋找驗證碼時會消耗更新，請在平常監控前執行，並縮短停機時間。
 2. 核對並填入畫面顯示的頻道及群組 ID。設定 `public_enabled = true`，重新執行 `doctor` 並啟動服務。正式使用前，在測試群組確認一般留言、巢狀回覆、僅擁有者核准、來源引用和私人警示。
-3. 告知試行參與者關於自動處理的資訊。用 `/pause` 和 `/resume` 控制發布，用 `/review` 查看草稿和標記，用 `/status` 查看處理及送達問題。暫停發布期間仍會進行內容管理。
+3. 告知試行參與者關於自動處理的資訊。用 `/pause` 和 `/resume` 控制發布，用 `/review` 查看草稿和標記，用 `/status` 查看處理及送達問題。暫停發布期間仍會進行內容管理。 擁有者的私人對話也會繼續運作。已核准回覆等待恢復發布，除非已到期或原討論串經過編輯。
 
 ## 復原與維護
 

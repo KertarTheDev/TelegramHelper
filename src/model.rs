@@ -6,7 +6,16 @@ use crate::{
 };
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
+
+const SEARCH_NANODOLLARS: i64 = 10_000_000;
+const TRANSCRIPTION_NANODOLLARS_PER_SECOND: i64 = 75_000;
+
+#[derive(Clone, Copy, Default)]
+pub struct CreditEstimate {
+    pub nanodollars: i64,
+    pub incomplete: bool,
+}
 
 #[derive(Clone, Copy)]
 pub enum Bucket {
@@ -34,17 +43,104 @@ pub struct Model<'a> {
     pub api: &'a Api,
     pub cfg: &'a Config,
     pub db: &'a Store,
+    estimate: Cell<CreditEstimate>,
 }
-pub fn rates(model: &str) -> Option<(i64, i64)> {
-    match model {
-        "gpt-6-luna" => Some((1, 2)),
-        "gpt-6.1-terra" => Some((2, 6)),
-        "gpt-6.2-sol" => Some((3, 12)),
-        "gpt-6.2-astra" => Some((9, 45)),
-        _ => None,
+
+struct Pricing {
+    ceiling_input: i64,
+    ceiling_output: i64,
+    input: i64,
+    cached: i64,
+    output: i64,
+}
+fn rates(model: &str) -> Option<Pricing> {
+    // Ceilings are in microdollars per token and stay conservative for the ledger.
+    // Standard-rate estimates are in nanodollars per token.
+    let (ceiling_input, ceiling_output, input, cached, output) = match model {
+        "gpt-6-luna" => (1, 2, 100, 10, 500),
+        "gpt-6.1-terra" => (2, 6, 1_000, 50, 5_000),
+        "gpt-6.2-sol" => (3, 12, 2_000, 100, 10_000),
+        "gpt-6.2-astra" => (9, 45, 8_000, 400, 40_000),
+        _ => return None,
+    };
+    Some(Pricing {
+        ceiling_input,
+        ceiling_output,
+        input,
+        cached,
+        output,
+    })
+}
+fn estimate_responses(p: &Pricing, usage: &Value, search_calls: i64) -> CreditEstimate {
+    let search_cost = search_calls * SEARCH_NANODOLLARS;
+    match (
+        usage["input_tokens"].as_i64(),
+        usage["output_tokens"].as_i64(),
+    ) {
+        (Some(input), Some(output))
+            if (0..=2_000_000).contains(&input) && (0..=200_000).contains(&output) =>
+        {
+            let cached = usage["input_tokens_details"]["cached_tokens"]
+                .as_i64()
+                .unwrap_or(0)
+                .clamp(0, input);
+            CreditEstimate {
+                nanodollars: search_cost
+                    + (input - cached) * p.input
+                    + cached * p.cached
+                    + output * p.output,
+                incomplete: false,
+            }
+        }
+        _ => CreditEstimate {
+            nanodollars: search_cost,
+            incomplete: true,
+        },
     }
 }
-impl Model<'_> {
+fn search_calls(response: &Value) -> i64 {
+    response["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["type"] == "web_search_call"
+                && (item["action"]["type"] == "search"
+                    || (item["action"]["type"].is_null() && item["status"] == "completed"))
+        })
+        .count() as i64
+}
+
+impl<'a> Model<'a> {
+    pub fn new(api: &'a Api, cfg: &'a Config, db: &'a Store) -> Self {
+        Self {
+            api,
+            cfg,
+            db,
+            estimate: Cell::default(),
+        }
+    }
+    pub fn take_estimate(&self) -> CreditEstimate {
+        self.estimate.take()
+    }
+    fn add_estimate(&self, usage: CreditEstimate) {
+        let prior = self.estimate.get();
+        self.estimate.set(CreditEstimate {
+            nanodollars: prior.nanodollars.saturating_add(usage.nanodollars),
+            incomplete: prior.incomplete || usage.incomplete,
+        });
+    }
+    fn note_unreported_usage(&self, err: &(dyn std::error::Error + Send + Sync + 'static)) {
+        if !err
+            .downcast_ref::<Failure>()
+            .is_some_and(|f| (400..500).contains(&f.status) && !matches!(f.status, 408 | 409))
+        {
+            self.add_estimate(CreditEstimate {
+                incomplete: true,
+                ..CreditEstimate::default()
+            });
+        }
+    }
     fn reserve(&self, bucket: Bucket, micros: i64) -> Result<i64> {
         let c = self.cfg;
         let mut db = self.db.conn()?;
@@ -128,9 +224,17 @@ impl Model<'_> {
         input: Value,
         mode: Mode,
     ) -> Result<Value> {
-        let (rate_in, rate_out) = rates(model).ok_or("model has no local pricing ceiling")?;
+        let pricing = rates(model).ok_or("model has no local pricing ceiling")?;
         let search = matches!(mode, Mode::Search);
-        let image = matches!(mode, Mode::Image);
+        // Responses accepts plain text or an array of typed input items.
+        let input = match mode {
+            Mode::Image { .. } if input.is_array() => input,
+            Mode::Image { .. } => return Err("image requests require typed input items".into()),
+            _ => match input {
+                Value::String(_) => input,
+                data => Value::String(data.to_string()),
+            },
+        };
         let max_output = if matches!(mode, Mode::Schema(_)) {
             500
         } else if matches!(bucket, Bucket::Private) {
@@ -140,13 +244,15 @@ impl Model<'_> {
         };
         let input_ceiling = if search {
             140000
-        } else if image {
-            32000
+        } else if let Mode::Image { text_bytes } = mode {
+            32000 + text_bytes as i64
         } else {
             (input.to_string().len() + prompt.len() + 4096) as i64
         };
         let tool_ceiling = if search { 50000 } else { 0 };
-        let worst = input_ceiling * rate_in + max_output * rate_out + tool_ceiling;
+        let worst = input_ceiling * pricing.ceiling_input
+            + max_output * pricing.ceiling_output
+            + tool_ceiling;
         let mut body = json!({"model":model,"instructions":prompt,"input":input,"store":false,"reasoning":{"effort":"low"},"max_output_tokens":max_output});
         match mode {
             Mode::Search => {
@@ -157,7 +263,7 @@ impl Model<'_> {
             Mode::Schema(schema) => {
                 body["text"] = json!({"format":{"type":"json_schema","name":"helper_result","schema":schema,"strict":true}})
             }
-            Mode::Text | Mode::Image => {}
+            Mode::Text | Mode::Image { .. } => {}
         }
         let mut attempt = 0;
         loop {
@@ -166,13 +272,21 @@ impl Model<'_> {
             match self.api.oa("responses", body.clone()).await {
                 Ok(res) => {
                     let usage = &res["usage"];
+                    self.add_estimate(estimate_responses(
+                        &pricing,
+                        usage,
+                        if search { search_calls(&res) } else { 0 },
+                    ));
                     if let (Some(i), Some(o)) = (
                         usage["input_tokens"].as_i64(),
                         usage["output_tokens"].as_i64(),
                     ) && (0..=2_000_000).contains(&i)
                         && (0..=200_000).contains(&o)
                     {
-                        self.charge(id, i * rate_in + o * rate_out + tool_ceiling)?;
+                        self.charge(
+                            id,
+                            i * pricing.ceiling_input + o * pricing.ceiling_output + tool_ceiling,
+                        )?;
                     }
                     if res["status"] != "completed" {
                         return Err("OpenAI response incomplete".into());
@@ -180,6 +294,7 @@ impl Model<'_> {
                     return Ok(res);
                 }
                 Err(err) => {
+                    self.note_unreported_usage(err.as_ref());
                     self.provider_error(err.as_ref())?;
                     if let Some(f) = err.downcast_ref::<Failure>()
                         && f.status == 429
@@ -207,9 +322,14 @@ impl Model<'_> {
         )?;
         let res = self.api.transcribe(&self.cfg.transcribe_model, bytes).await;
         if let Err(err) = &res {
+            self.note_unreported_usage(err.as_ref());
             self.provider_error(err.as_ref())?;
         }
         let value = res?;
+        self.add_estimate(CreditEstimate {
+            nanodollars: duration.max(1) * TRANSCRIPTION_NANODOLLARS_PER_SECOND,
+            incomplete: false,
+        });
         Ok(value["text"]
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 12_000)
@@ -233,7 +353,7 @@ pub enum Mode {
     Search,
     Schema(Value),
     Text,
-    Image,
+    Image { text_bytes: usize },
 }
 pub fn output(result: &Value) -> Result<&Value> {
     result["output"]
@@ -287,7 +407,7 @@ pub fn cited(result: &Value) -> Result<(String, Vec<Value>)> {
             Some(*count)
         }))
         .collect();
-    if offsets.last().copied().unwrap_or(0) > 4096 {
+    if offsets.last().copied().unwrap_or(0) > 3950 {
         return Err("researched answer exceeds Telegram limit".into());
     }
     let mut entities = Vec::new();
@@ -352,6 +472,20 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn estimate_uses_cached_rates_and_counts_only_billable_search_actions() {
+        let pricing = rates("gpt-6.2-sol").unwrap();
+        let response = json!({
+            "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":20},
+            "output":[{"type":"web_search_call","action":{"type":"search"}},{"type":"web_search_call","action":{"type":"open_page"}}],
+        });
+        let estimate = estimate_responses(&pricing, &response["usage"], search_calls(&response));
+        assert_eq!(estimate.nanodollars, 10_324_000);
+        assert!(!estimate.incomplete);
+        let missing = estimate_responses(&pricing, &Value::Null, search_calls(&response));
+        assert_eq!(missing.nanodollars, SEARCH_NANODOLLARS);
+        assert!(missing.incomplete);
+    }
+    #[test]
     fn budget_reservations_persist_and_hold_capacity() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("helper-budget-test-{}", crate::nonce()?));
         std::fs::create_dir(&dir)?;
@@ -364,11 +498,7 @@ mod tests {
                 ..Config::default()
             };
             let api = Api::new("dummy".into(), "dummy".into())?;
-            let model = Model {
-                api: &api,
-                cfg: &config,
-                db: &db,
-            };
+            let model = Model::new(&api, &config, &db);
             let id = model.reserve(Bucket::Private, 7000)?;
             assert!(model.reserve(Bucket::Private, 4000).is_err());
             model.charge(id, 5000)?;

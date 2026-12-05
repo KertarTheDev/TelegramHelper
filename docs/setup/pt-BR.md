@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 Envie uma pergunta escrita, uma foto e um áudio. Confirme um lembrete de teste, reinicie o Helper e verifique a entrega no chat privado. Use `/remind task and date/time` para esclarecer os detalhes e `/reminders` para listar ou cancelar lembretes.
 
+## Ativar tópicos e histórico privados
+
+Ative os tópicos privados no BotFather e permita que usuários os criem se essa opção aparecer. Crie um tópico no chat do bot e use `/help` para verificar se a resposta chega ao mesmo tópico. A verificação dos IDs do proprietário vale para todos os tópicos. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+Em `$HELPER_HOME/config.toml`, ajuste `private_history_messages = 10`. O intervalo é de 0 a 30. Use 0 para desativar. O Helper usa até esse número de mensagens anteriores do mesmo tópico, incluindo textos, transcrições e respostas relevantes cuja entrega o Telegram confirmou. O histórico começa nas novas mensagens processadas e expira após sete dias. Comandos, alertas espontâneos e notificações de lembretes não entram no histórico. O chat principal tem histórico próprio. Lembretes confirmados retornam ao tópico de origem, e alertas espontâneos de moderação vão para o chat principal.
+
 ## Ativar a discussão pública
 
 1. Pare o Helper e execute `docker compose run --rm --no-deps helper discover public`. Publique o código de verificação no canal de teste. O comando consome atualizações ao buscar o código. Use-o antes de iniciar o monitoramento normal e mantenha a interrupção breve.
 2. Verifique e informe os IDs do canal e do grupo. Defina `public_enabled = true`, repita `doctor` e inicie o serviço. No grupo de teste, verifique comentários comuns, respostas encadeadas, aprovação exclusiva do proprietário, citações e alertas privados.
-3. Informe a comunidade de teste sobre o processamento automático. Use `/pause` e `/resume` para controlar a publicação, `/review` para rascunhos e sinalizações e `/status` para incidentes de processamento ou entrega. A moderação continua durante a pausa.
+3. Informe a comunidade de teste sobre o processamento automático. Use `/pause` e `/resume` para controlar a publicação, `/review` para rascunhos e sinalizações e `/status` para incidentes de processamento ou entrega. A moderação continua durante a pausa. O chat privado também continua. Respostas já aprovadas esperam a retomada, desde que não expirem e que a conversa original não seja editada.
 
 ## Recuperação e manutenção
 

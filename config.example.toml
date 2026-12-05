@@ -11,6 +11,8 @@ period_end = 0
 private_cents = 1500
 public_cents = 700
 classification_cents = 300
+# Previous private messages per topic. Set to 0 to disable memory.
+private_history_messages = 10
 
 # Optional overrides must use an implemented model and pricing profile.
 intent_model = "gpt-6-luna"

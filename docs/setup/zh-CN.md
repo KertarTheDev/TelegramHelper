@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 发送文字问题、照片和语音。确认一条测试提醒，重启 Helper，然后在私聊检查是否送达。需要补充详情时使用 `/remind task and date/time`，查看或取消待发送提醒时使用 `/reminders`。
 
+## 启用私聊话题和历史
+
+在 BotFather 启用私聊话题。如果有相应选项，请允许用户创建话题。在机器人私聊新建话题并发送 `/help`，验证回复回到同一话题。每个话题都检查所有者 ID。 [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+在 `$HELPER_HOME/config.toml` 中设置 `private_history_messages = 10`。可取 0–30，设为 0 时关闭历史。Helper 最多使用同一话题中相应数量的先前对话消息，包括文字、语音转录及 Telegram 已确认送达的实质回复。历史从新处理的消息开始，七天后过期。命令、主动警示和定时提醒通知不计入历史。主聊天有独立历史。确认后的提醒发回原话题，主动审核警示发到主聊天。
+
 ## 启用公开讨论
 
 1. 停止 Helper，运行 `docker compose run --rm --no-deps helper discover public`。将验证口令作为测试频道帖子发布。该命令在查找口令时会消费更新，请在正常监控前使用，并缩短停机时间。
 2. 核对并填写显示的频道与群组 ID。设置 `public_enabled = true`，重新运行 `doctor` 并启动服务。接入正式频道前，在测试群组验证普通评论、嵌套回复、仅所有者审批、来源引用和私人警示。
-3. 告知试运行参与者有关自动处理的信息。使用 `/pause` 和 `/resume` 控制发布，使用 `/review` 查看草稿和标记，使用 `/status` 查看处理或送达故障。暂停发布时仍会进行内容审核。
+3. 告知试运行参与者有关自动处理的信息。使用 `/pause` 和 `/resume` 控制发布，使用 `/review` 查看草稿和标记，使用 `/status` 查看处理或送达故障。暂停发布时仍会进行内容审核。 所有者私聊仍可用。已批准的回复会排队等候恢复发布，除非回复过期或原讨论串被编辑。
 
 ## 恢复与维护
 

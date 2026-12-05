@@ -8,6 +8,7 @@ Helper is a private Telegram assistant and a public discussion bot for the chann
 - Classify every eligible public comment as `no_action`, `answer`, or `report`. Keep classification tool-free. Give a report precedence over answering when material abuse concerns remain. Alert the configured channel owner privately for each flagged case. The owner applies any block or removal manually.
 - Keep public answers short and within the cap. Draft directly from the post or thread when its context is sufficient. Use live search and usable citations for researched claims. Require validated output and authenticated approval of the exact live draft before replying to the original comment. Support Russian and English.
 - Accept private requests and media from the authenticated owner in the bot DM. Skip community moderation in that flow. Keep private content separate from community answers and review context. Confirm reminder text and the resolved date, time, and time zone with the owner before storing a reminder for DM delivery.
+- Route private responses to the topic of the authorized request. Scope private history by owner chat and topic, with a configurable bounded window. Keep private history out of public requests and out of web-enabled requests. A tool-free call may derive a sanitized standalone search query from the current request and its topic history.
 - Keep keys, raw request bodies, private media, and message text out of logs. Use redacted search input and bounded data retention.
 
 ## Runtime and state
@@ -18,6 +19,7 @@ Helper is a private Telegram assistant and a public discussion bot for the chann
 
 ## Verification
 
+- When you discover a bug, trace it to the invariant that failed and check every path that shares it. Prevent the same class of failure with a shared rule, type, validation, or constraint that makes the invalid state hard to represent. Add regression coverage through the normal entry point for the original bug and the related paths. Run those checks before publishing.
 - Use synthetic Telegram updates and mocked APIs for routine tests. Cover classification outcomes, authorization before media downloads, context-only drafts, prompt-injection resistance, citations, threaded replies, stale approvals, reminder confirmation and restart, replay, edits, timeouts, and quota exhaustion.
 - Use a disposable bot, test channel, and discussion group for integration checks before enabling live groups. Obtain explicit owner authorization before sending to production chats or changing bot permissions.
 - Use the installation and service commands in the [operator setup guide](docs/setup.md). Run cargo fmt, cargo clippy, and cargo test before shipping.

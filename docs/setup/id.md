@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 Kirim pertanyaan teks, foto, dan pesan suara. Konfirmasi pengingat uji, mulai ulang Helper, dan periksa pengirimannya. Gunakan `/remind task and date/time` untuk melengkapi rincian dan `/reminders` untuk menampilkan atau membatalkan pengingat.
 
+## Mengaktifkan topik dan riwayat pribadi
+
+Aktifkan topik chat pribadi di BotFather dan izinkan pengguna membuatnya jika ada opsi tersebut. Buat topik dalam chat bot dan kirim `/help` untuk memastikan balasan tetap berada di topik itu. Pemeriksaan ID pemilik berlaku di semua topik. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+Atur `private_history_messages = 10` di `$HELPER_HOME/config.toml`. Nilainya 0–30, dan 0 mematikan riwayat. Helper menggunakan hingga sejumlah itu pesan sebelumnya dari topik yang sama, termasuk teks, transkrip dan jawaban substantif yang pengirimannya dikonfirmasi Telegram. Riwayat mulai dari pesan baru yang diproses dan kedaluwarsa setelah tujuh hari. Perintah, peringatan spontan dan notifikasi pengingat tidak dihitung. Chat utama memiliki riwayat tersendiri. Pengingat terkonfirmasi kembali ke topik asal, sedangkan peringatan moderasi spontan masuk chat utama.
+
 ## Mengaktifkan diskusi publik
 
 1. Hentikan Helper lalu jalankan `docker compose run --rm --no-deps helper discover public`. Terbitkan kode verifikasi di kanal uji. Perintah ini mengonsumsi pembaruan saat mencari kode. Jalankan sebelum pemantauan rutin dan persingkat jedanya.
 2. Periksa serta masukkan ID kanal dan grup. Atur `public_enabled = true`, jalankan ulang `doctor` dan mulai layanan. Periksa komentar umum, balasan bertingkat, persetujuan khusus pemilik, rujukan dan tanda privat di grup uji.
-3. Beri tahu peserta uji tentang pemrosesan otomatis. Gunakan `/pause` dan `/resume` untuk publikasi, `/review` untuk draf dan laporan, dan `/status` untuk masalah pemrosesan atau pengiriman. Moderasi tetap berlangsung saat dijeda.
+3. Beri tahu peserta uji tentang pemrosesan otomatis. Gunakan `/pause` dan `/resume` untuk publikasi, `/review` untuk draf dan laporan, dan `/status` untuk masalah pemrosesan atau pengiriman. Moderasi tetap berlangsung saat dijeda. Chat pribadi pemilik tetap tersedia. Balasan yang disetujui menunggu publikasi dilanjutkan selama belum kedaluwarsa atau percakapan asal belum disunting.
 
 ## Pemulihan dan pemeliharaan
 

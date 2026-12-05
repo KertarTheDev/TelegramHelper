@@ -50,11 +50,17 @@ docker compose logs --tail=50 helper
 
 Send a text question, a photo, and a voice note. Confirm a test reminder, restart Helper, and check delivery in the DM. Use `/remind task and date/time` if clarification is needed, and `/reminders` to list or cancel pending reminders.
 
+## Enable private topics and memory
+
+In BotFather, enable topics for the bot’s private chats and allow users to create topics if that option is shown. Open the bot DM in Telegram, create a topic, and send `/help` there to check that the answer stays in the topic. The owner ID checks apply to every topic. [Telegram private-chat topics](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+In `$HELPER_HOME/config.toml`, set `private_history_messages = 10` to change the default window. Allowed values are 0–30 and 0 disables memory. Helper remembers up to that many preceding conversation messages in the same topic, including your text or voice transcripts and substantive bot replies that Telegram confirmed. History starts with new messages processed by Helper and expires after seven days. Commands, unsolicited alerts, and scheduled reminder notifications are outside the history window. The main chat has a separate history. Confirmed reminders return to their original topic, while unsolicited moderation alerts go to the main chat.
+
 ## Enable the public discussion
 
 1. Stop Helper and run `docker compose run --rm --no-deps helper discover public`. Publish its challenge as a test channel post. This setup command consumes updates while seeking the challenge, so use it before ordinary monitoring and keep the stopped window short.
 2. Verify the displayed channel and group IDs and put them in the config. Set `public_enabled = true`, rerun `doctor`, and start the service. Check ordinary comments, nested replies, owner-only approval, citations, and private flags in the disposable group before using the real channel.
-3. Tell the pilot community about automated processing. Use `/pause` and `/resume` for publishing control, `/review` for pending drafts and flags, and `/status` for processing and delivery incidents. Moderation continues while publishing is paused.
+3. Tell the pilot community about automated processing. Use `/pause` and `/resume` for publishing control, `/review` for pending drafts and flags, and `/status` for processing and delivery incidents. Moderation and owner DMs continue while publishing is paused. Previously approved replies stay queued until publishing resumes, subject to expiry or edits to the original thread.
 
 ## Recovery and maintenance
 

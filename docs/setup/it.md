@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 Invia una domanda, una foto e un messaggio vocale. Conferma un promemoria di test, riavvia Helper e controlla la consegna. Usa `/remind task and date/time` per chiarire i dettagli e `/reminders` per visualizzare o annullare promemoria.
 
+## Abilitare argomenti e cronologia privati
+
+In BotFather abilita gli argomenti per le chat private e, se disponibile, consenti agli utenti di crearli. Crea un argomento nella chat con il bot e invia `/help` per verificare che la risposta rimanga nello stesso argomento. Gli ID del proprietario vengono verificati in tutti gli argomenti. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+Imposta `private_history_messages = 10` in `$HELPER_HOME/config.toml`. Sono ammessi i valori da 0 a 30. Il valore 0 disattiva la memoria. Helper usa fino a quel numero di messaggi precedenti dello stesso argomento, inclusi testi, trascrizioni e risposte sostanziali consegnate secondo Telegram. La cronologia parte dai nuovi messaggi elaborati e scade dopo sette giorni. Esclude comandi, avvisi spontanei e notifiche dei promemoria. La chat principale ha una cronologia separata. I promemoria confermati tornano all’argomento di origine e gli avvisi spontanei di moderazione vanno nella chat principale.
+
 ## Abilitare la discussione pubblica
 
 1. Ferma Helper ed esegui `docker compose run --rm --no-deps helper discover public`. Pubblica il codice di verifica nel canale di test. Il comando consuma gli aggiornamenti mentre cerca il codice. Usalo prima della normale attività e mantieni breve l’interruzione.
 2. Verifica e inserisci gli ID del canale e del gruppo. Imposta `public_enabled = true`, riesegui `doctor` e avvia il servizio. Verifica commenti ordinari, risposte annidate, approvazione riservata al proprietario, citazioni e avvisi privati nel gruppo di prova.
-3. Informa i partecipanti dell’elaborazione automatizzata. Usa `/pause` e `/resume` per gestire le pubblicazioni, `/review` per bozze e segnalazioni e `/status` per problemi di elaborazione e consegna. La moderazione continua durante la pausa.
+3. Informa i partecipanti dell’elaborazione automatizzata. Usa `/pause` e `/resume` per gestire le pubblicazioni, `/review` per bozze e segnalazioni e `/status` per problemi di elaborazione e consegna. La moderazione continua durante la pausa. La chat privata rimane attiva. Le risposte già approvate restano in coda fino alla ripresa, salvo scadenza o modifica della discussione originale.
 
 ## Ripristino e manutenzione
 

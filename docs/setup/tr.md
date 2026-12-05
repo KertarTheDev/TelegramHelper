@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 Yazılı soru, fotoğraf ve sesli ileti gönderin. Bir deneme hatırlatıcısını onaylayın, Helper’ı yeniden başlatın ve teslimi özel sohbette kontrol edin. Ayrıntıları netleştirmek için `/remind task and date/time`, bekleyen hatırlatıcıları görmek ya da iptal etmek için `/reminders` kullanın.
 
+## Özel konuları ve geçmişi etkinleştirme
+
+BotFather’da özel sohbet konularını açın ve seçenek varsa kullanıcıların konu oluşturmasına izin verin. Bot sohbetinde konu açıp `/help` gönderin. Yanıtın aynı konuda kaldığını doğrulayın. Sahip kimlikleri her konuda kontrol edilir. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+`$HELPER_HOME/config.toml` içinde `private_history_messages = 10` ayarını kullanın. Aralık 0–30’dur ve 0 geçmişi kapatır. Helper aynı konudaki en çok bu kadar önceki iletiyi kullanır. Metin, ses dökümü ve Telegram’ın teslimini onayladığı içerikli bot yanıtları dahildir. Geçmiş yeni işlenen iletilerle başlar ve yedi gün sonra sona erer. Komutlar, kendiliğinden gelen uyarılar ve hatırlatıcı bildirimleri sayılmaz. Ana sohbetin geçmişi ayrıdır. Onaylanan hatırlatıcılar ilk konuya, kendiliğinden gelen moderasyon uyarıları ana sohbete gider.
+
 ## Herkese açık tartışmayı etkinleştirme
 
 1. Helper’ı durdurun ve `docker compose run --rm --no-deps helper discover public` çalıştırın. Gösterilen kodu test kanalında paylaşın. Komut kodu ararken güncellemeleri tüketir. Normal izleme başlamadan kullanın ve kesintiyi kısa tutun.
 2. Kanal ve grup kimliklerini doğrulayıp yapılandırmaya girin. `public_enabled = true` yapın, `doctor` komutunu yineleyin ve hizmeti başlatın. Normal yorumları, iç içe yanıtları, yalnızca sahibin onayını, kaynakları ve özel uyarıları test grubunda doğrulayın.
-3. Pilot gruba otomatik işlemeyi bildirin. Yayın denetimi için `/pause` ve `/resume`, taslak ve işaretler için `/review`, işlem ve teslim hataları için `/status` kullanın. Moderasyon duraklama sırasında sürer.
+3. Pilot gruba otomatik işlemeyi bildirin. Yayın denetimi için `/pause` ve `/resume`, taslak ve işaretler için `/review`, işlem ve teslim hataları için `/status` kullanın. Moderasyon duraklama sırasında sürer. Sahibin özel sohbeti çalışmaya devam eder. Onaylı yanıtlar süresi dolmadığı veya ilk ileti dizisi düzenlenmediği sürece yayına devam edilmesini bekler.
 
 ## Kurtarma ve bakım
 

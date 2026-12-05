@@ -52,11 +52,17 @@ docker compose logs --tail=50 helper
 
 Sende eine Textfrage, ein Foto und eine Sprachnachricht. Bestätige eine Testerinnerung, starte Helper neu und prüfe die Zustellung. Nutze `/remind task and date/time` zur Präzisierung und `/reminders` zum Anzeigen oder Stornieren ausstehender Erinnerungen.
 
+## Private Themen und Verlauf aktivieren
+
+Aktiviere in BotFather Themen für Privatchats. Erlaube Benutzern das Erstellen von Themen, falls die Option angezeigt wird. Erstelle im Bot-Privatchat ein Thema und sende darin `/help`. Die Antwort sollte dort bleiben. Die Prüfung der Betreiber-IDs gilt in jedem Thema. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
+
+Setze in `$HELPER_HOME/config.toml` `private_history_messages = 10`. Erlaubt sind 0 bis 30, wobei 0 den Verlauf deaktiviert. Helper verwendet bis zu dieser Anzahl vorangegangener Nachrichten desselben Themas, darunter Text, Transkripte und inhaltliche Bot-Antworten, deren Zustellung Telegram bestätigt hat. Der Verlauf beginnt mit neu verarbeiteten Nachrichten und läuft nach sieben Tagen ab. Befehle, unaufgeforderte Hinweise und fällige Erinnerungen werden nicht berücksichtigt. Der Hauptchat hat einen eigenen Verlauf. Bestätigte Erinnerungen gehen ins ursprüngliche Thema, automatische Moderationshinweise in den Hauptchat.
+
 ## Öffentliche Diskussion aktivieren
 
 1. Stoppe Helper und führe `docker compose run --rm --no-deps helper discover public` aus. Veröffentliche den Prüfcode als Beitrag im Testkanal. Der Befehl verbraucht Updates auf der Suche nach dem Code. Nutze ihn vor dem normalen Betrieb und halte die Unterbrechung kurz.
 2. Prüfe die angezeigten Kanal- und Gruppen-IDs und trage sie ein. Setze `public_enabled = true`, führe `doctor` erneut aus und starte den Dienst. Teste gewöhnliche Kommentare, verschachtelte Antworten, Freigabe nur durch den Betreiber, Quellen und private Meldungen in der Testgruppe.
-3. Informiere die Testgruppe über die automatische Verarbeitung. Verwende `/pause` und `/resume` zum Steuern der Veröffentlichung, `/review` für ausstehende Entwürfe und Meldungen sowie `/status` für Verarbeitungs- und Zustellprobleme. Die Moderation läuft während der Pause weiter.
+3. Informiere die Testgruppe über die automatische Verarbeitung. Verwende `/pause` und `/resume` zum Steuern der Veröffentlichung, `/review` für ausstehende Entwürfe und Meldungen sowie `/status` für Verarbeitungs- und Zustellprobleme. Die Moderation läuft während der Pause weiter. Privatchats bleiben ebenfalls aktiv. Bereits genehmigte Antworten bleiben bis zur Fortsetzung in der Warteschlange, sofern sie nicht ablaufen oder sich der ursprüngliche Thread ändert.
 
 ## Wiederherstellung und Wartung
 

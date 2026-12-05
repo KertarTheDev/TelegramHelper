@@ -5,12 +5,49 @@ use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone)]
 pub struct Store(PathBuf);
+
+#[derive(Clone, Copy)]
+pub enum JobLane {
+    OwnerRequest = 0,
+    PublicComment = 1,
+    OwnerControl = 2,
+}
+
+pub enum OwnerCommand {
+    Help,
+    Status,
+    Review,
+    Reminders,
+    Pause,
+    Resume,
+}
+impl OwnerCommand {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "/start" | "/help" => Self::Help,
+            "/status" => Self::Status,
+            "/review" => Self::Review,
+            "/reminders" => Self::Reminders,
+            "/pause" => Self::Pause,
+            "/resume" => Self::Resume,
+            _ => return None,
+        })
+    }
+}
 pub struct Job {
     pub id: i64,
     pub event: Value,
     pub chat: i64,
     pub message: i64,
     pub root: i64,
+}
+impl Job {
+    pub fn owner_topic(&self) -> i64 {
+        self.event["message"]["message_thread_id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .unwrap_or(0)
+    }
 }
 pub struct Outbound {
     pub id: i64,
@@ -23,15 +60,20 @@ impl Store {
     pub fn new(path: PathBuf) -> Result<Self> {
         let this = Self(path);
         let mut db = this.conn()?;
-        match db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? {
-            0 => {
-                db.execute_batch("PRAGMA journal_mode=WAL;")?;
-                let migration = db.transaction()?;
+        let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+        if version > 2 {
+            return Err("database schema is newer than this Helper build".into());
+        }
+        if version == 0 {
+            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        }
+        if version < 2 {
+            let migration = db.transaction()?;
+            if version == 0 {
                 migration.execute_batch(include_str!("schema.sql"))?;
-                migration.commit()?;
             }
-            1 => {}
-            _ => return Err("database schema is newer than this Helper build".into()),
+            migration.execute_batch(include_str!("private_topics.sql"))?;
+            migration.commit()?;
         }
         let recovery = db.transaction()?;
         recovery.execute_batch(
@@ -60,6 +102,31 @@ impl Store {
             )
             .optional()?)
     }
+    pub fn record_poll_success(&self, cfg: &Config, at: i64) -> Result<()> {
+        let mut db = self.conn()?;
+        let tx = db.transaction()?;
+        let previous: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='poll_healthy'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous
+            && at.saturating_sub(previous) >= 86400
+        {
+            dm(
+                &tx,
+                cfg,
+                &format!("gap-{previous}"),
+                1,
+                "Telegram polling was unavailable long enough for some queued updates to expire.",
+            )?;
+        }
+        tx.execute("INSERT INTO settings VALUES('poll_healthy',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[at])?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn ingest(&self, cfg: &Config, updates: &[Value]) -> Result<()> {
         let mut db = self.conn()?;
         let tx = db.transaction()?;
@@ -85,7 +152,7 @@ impl Store {
                     && cb["message"]["chat"]["id"] == cfg.owner_chat_id
                     && cb["message"]["chat"]["type"] == "private"
                 {
-                    tx.execute("INSERT INTO jobs(lane, event, chat, message, root, created) VALUES (2,?1,?2,0,0,?3)",params![event.to_string(),cfg.owner_chat_id,now()])?;
+                    tx.execute("INSERT INTO jobs(lane, event, chat, message, root, created) VALUES (?1,?2,?3,0,0,?4)",params![JobLane::OwnerControl as i64,event.to_string(),cfg.owner_chat_id,now()])?;
                 }
                 continue;
             }
@@ -123,13 +190,12 @@ impl Store {
                 && msg["from"]["id"] == cfg.owner_user_id
                 && !edited
             {
-                let control = msg["text"].as_str().is_some_and(|text| {
-                    matches!(
-                        text,
-                        "/pause" | "/resume" | "/status" | "/review" | "/reminders"
-                    )
-                });
-                tx.execute("INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,0,?5)",params![if control {2}else{0},event.to_string(),chat,mid,now()])?;
+                let lane = if msg["text"].as_str().and_then(OwnerCommand::parse).is_some() {
+                    JobLane::OwnerControl
+                } else {
+                    JobLane::OwnerRequest
+                };
+                tx.execute("INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,0,?5)",params![lane as i64,event.to_string(),chat,mid,now()])?;
                 continue;
             }
             if !cfg.public_enabled || chat != cfg.discussion_id {
@@ -207,8 +273,8 @@ impl Store {
             }
             if !original.is_empty() {
                 let waiting: i64 = tx.query_row(
-                    "SELECT count(*) FROM jobs WHERE lane=1 AND status='queued'",
-                    [],
+                    "SELECT count(*) FROM jobs WHERE lane=?1 AND status='queued'",
+                    [JobLane::PublicComment as i64],
                     |r| r.get(0),
                 )?;
                 if waiting >= 150 {
@@ -223,7 +289,7 @@ impl Store {
                 }
                 let mut item = json!({"text":bounded,"fingerprint":fingerprint,"sender":msg["sender_chat"]["id"].as_i64().or(msg["from"]["id"].as_i64()).unwrap_or(0)});
                 item["oversized"] = json!(bounded.chars().count() > 4000);
-                tx.execute("INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(1,?1,?2,?3,?4,?5)",params![item.to_string(),chat,mid,root,now()])?;
+                tx.execute("INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,?5,?6)",params![JobLane::PublicComment as i64,item.to_string(),chat,mid,root,now()])?;
             }
         }
         if let Some(id) = max_id {
@@ -232,10 +298,10 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn job(&self, lane: i64) -> Result<Option<Job>> {
+    pub fn job(&self, lane: JobLane) -> Result<Option<Job>> {
         Ok(self.conn()?.query_row(
             "UPDATE jobs SET status='running' WHERE id=(SELECT id FROM jobs WHERE lane=?1 AND status='queued' ORDER BY id LIMIT 1) RETURNING id,event,chat,message,root",
-            [lane], |r| {
+            [lane as i64], |r| {
                 let value:String = r.get(1)?;
                 Ok(Job{id:r.get(0)?,event:serde_json::from_str(&value).unwrap_or(Value::Null),chat:r.get(2)?,message:r.get(3)?,root:r.get(4)?})
             }).optional()?)
@@ -247,9 +313,34 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn private_history(&self, c: &Config, job: &Job) -> Result<Vec<Value>> {
+        let db = self.conn()?;
+        let mut stmt = db.prepare(
+            "SELECT role, text FROM private_history
+              WHERE chat=?1 AND topic=?2 AND message<?3 AND created>=?4
+              ORDER BY message DESC LIMIT ?5",
+        )?;
+        let mut history = stmt
+            .query_map(
+                params![
+                    c.owner_chat_id,
+                    job.owner_topic(),
+                    job.message,
+                    now() - 604800,
+                    c.private_history_messages
+                ],
+                |row| Ok(json!({"role":row.get::<_,String>(0)?,"text":row.get::<_,String>(1)?})),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        history.reverse();
+        Ok(history)
+    }
     pub fn next_outbound(&self) -> Result<Option<Outbound>> {
         Ok(self.conn()?.query_row(
-            "UPDATE outbound SET status='sending',attempts=attempts+1 WHERE id=(SELECT id FROM outbound WHERE status='queued' AND due<=?1 ORDER BY priority,id LIMIT 1) RETURNING id,method,body,attempts",
+            "UPDATE outbound SET status='sending',attempts=attempts+1
+             WHERE id=(SELECT id FROM outbound WHERE status='queued' AND due<=?1
+                 AND (key NOT LIKE 'reply:%' OR NOT EXISTS(SELECT 1 FROM settings WHERE key='paused' AND value=1))
+                 ORDER BY priority,id LIMIT 1) RETURNING id,method,body,attempts",
             [now()], |r| {
                 let raw:String=r.get(2)?;
                 Ok(Outbound{id:r.get(0)?,method:r.get(1)?,body:serde_json::from_str(&raw).unwrap_or(Value::Null),attempts:r.get(3)?})
@@ -258,7 +349,10 @@ impl Store {
     pub fn purge(&self) -> Result<()> {
         self.conn()?.execute_batch(
             "DELETE FROM updates WHERE seen<unixepoch()-518400;
-             UPDATE drafts SET status='expired', body='' WHERE expires<=unixepoch() AND status='pending';
+             DELETE FROM private_history WHERE created<unixepoch()-604800;
+             UPDATE outbound SET status='cancelled' WHERE status='queued'
+                 AND key IN (SELECT 'reply:'||chat||':'||message FROM drafts WHERE status='approved' AND expires<=unixepoch());
+             UPDATE drafts SET status='expired', body='' WHERE expires<=unixepoch() AND status IN ('pending','approved');
              UPDATE jobs SET status='failed',event='null' WHERE status='queued' AND created<unixepoch()-3600;
              DELETE FROM jobs WHERE created<unixepoch()-2592000;
              UPDATE drafts SET body='' WHERE created<unixepoch()-604800;
@@ -283,7 +377,7 @@ fn invalidate(db: &Connection, chat: i64, id: i64, field: &str) -> Result<()> {
     db.execute(&format!("UPDATE outbound SET status='cancelled' WHERE status='queued' AND key IN (SELECT 'reply:'||chat||':'||message FROM drafts WHERE chat=?1 AND {field}=?2 AND status='approved')"),params![chat,id])?;
     db.execute(&format!("UPDATE drafts SET status='stale' WHERE chat=?1 AND {field}=?2 AND status IN ('pending','approved')"),params![chat,id])?;
     if field != "parent" {
-        db.execute(&format!("UPDATE jobs SET status='stale',event='null' WHERE chat=?1 AND {field}=?2 AND status='queued' AND lane=1"),params![chat,id])?;
+        db.execute(&format!("UPDATE jobs SET status='stale',event='null' WHERE chat=?1 AND {field}=?2 AND status='queued' AND lane=?3"),params![chat,id,JobLane::PublicComment as i64])?;
     }
     Ok(())
 }
@@ -297,10 +391,61 @@ pub fn send(db: &Connection, key: &str, priority: i64, body: &Value) -> Result<(
     Ok(())
 }
 pub fn dm(db: &Connection, c: &Config, key: &str, priority: i64, text: &str) -> Result<()> {
-    send(
-        db,
-        key,
-        priority,
-        &json!({"chat_id":c.owner_chat_id,"text":text,"link_preview_options":{"is_disabled":true}}),
-    )
+    send(db, key, priority, &dm_payload(c, 0, text))
+}
+
+pub fn dm_payload(c: &Config, topic: i64, text: &str) -> Value {
+    let mut body =
+        json!({"chat_id":c.owner_chat_id,"text":text,"link_preview_options":{"is_disabled":true}});
+    if topic > 0 {
+        body["message_thread_id"] = json!(topic);
+    }
+    body
+}
+
+pub fn remember(
+    db: &Connection,
+    chat: i64,
+    topic: i64,
+    message: i64,
+    role: &str,
+    text: &str,
+) -> Result<()> {
+    let text: String = text.chars().take(1500).collect();
+    if !text.trim().is_empty() {
+        db.execute(
+            "INSERT OR IGNORE INTO private_history VALUES(?1,?2,?3,?4,?5,?6)",
+            params![chat, topic, message, role, text, now()],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn send_conversation(
+    db: &Connection,
+    key: &str,
+    body: &Value,
+    memory_enabled: bool,
+) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO outbound(key,priority,method,body,due,remember) VALUES(?1,2,'sendMessage',?2,?3,?4)",params![key,body.to_string(),now(),memory_enabled])?;
+    Ok(())
+}
+
+pub fn remember_delivery(
+    db: &Connection,
+    c: &Config,
+    outbound_id: i64,
+    message: i64,
+) -> Result<()> {
+    if c.private_history_messages > 0 {
+        db.execute(
+            "INSERT OR IGNORE INTO private_history
+             SELECT ?1, COALESCE(json_extract(body,'$.message_thread_id'),0), ?2, 'assistant',
+                    substr(json_extract(body,'$.text'),1,1500), ?3
+             FROM outbound WHERE id=?4 AND status='sent' AND remember=1
+                 AND json_extract(body,'$.chat_id')=?1 AND json_type(body,'$.text')='text'",
+            params![c.owner_chat_id, message, now(), outbound_id],
+        )?;
+    }
+    Ok(())
 }
