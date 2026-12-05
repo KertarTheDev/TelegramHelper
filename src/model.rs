@@ -304,16 +304,25 @@ impl<'a> Model<'a> {
                 }
                 Err(err) => {
                     self.handle_request_failure(id, err.as_ref())?;
-                    if let Some(f) = err.downcast_ref::<Failure>()
-                        && f.status == 429
-                        && f.code != "API credit exhausted"
-                        && !search
-                        && attempt < 3
-                        && f.delay.unwrap_or(2) <= 10
-                    {
-                        tokio::time::sleep(Duration::from_secs(f.delay.unwrap_or(attempt * 2)))
+                    if let Some(failure) = err.downcast_ref::<Failure>() {
+                        // Only an explicit tool-definition rejection can
+                        // trigger the legacy tool. Reserve again before sending it.
+                        if search && attempt == 1 && failure.web_tool_rejected() {
+                            body["tools"] = json!([{"type":"web_search_preview"}]);
+                            continue;
+                        }
+                        if !search
+                            && failure.status == 429
+                            && failure.code != "API credit exhausted"
+                            && attempt < 3
+                            && failure.delay.unwrap_or(2) <= 10
+                        {
+                            tokio::time::sleep(Duration::from_secs(
+                                failure.delay.unwrap_or(attempt * 2),
+                            ))
                             .await;
-                        continue;
+                            continue;
+                        }
                     }
                     return Err(err);
                 }

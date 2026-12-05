@@ -1872,16 +1872,31 @@ mod tests {
             "Riverside Museum; private detail",
         )?;
         let outputs = [
-            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"search\":true,\"query\":\"Riverside Museum opening times private@example.com\"}"}]}]}),
-            json!({"status":"completed","output":[{"type":"web_search_call","status":"completed"},{"type":"message","content":[{"type":"output_text","text":"Opening times","annotations":[{"type":"url_citation","start_index":0,"end_index":13,"url":"https://example.com"}]}]}]}),
+            (
+                200,
+                json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"search\":true,\"query\":\"Riverside Museum opening times private@example.com\"}"}]}]}),
+            ),
+            (
+                400,
+                json!({"error":{"code":"unsupported_value","param":"tools[0].type","message":"Synthetic provider rejection"}}),
+            ),
+            (
+                200,
+                json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[{"type":"web_search_call","status":"completed"},{"type":"message","content":[{"type":"output_text","text":"Opening times","annotations":[{"type":"url_citation","start_index":0,"end_index":13,"url":"https://example.com"}]}]}]}),
+            ),
         ];
-        let server = mock_openai(&mut f.api, outputs, |index, _, body| {
+        let server = mock_openai_with_status(&mut f.api, outputs, |index, _, body| {
             let input = body["input"].as_str().unwrap();
             if index == 0 {
                 assert!(body["tools"].is_null());
                 assert!(input.contains("Riverside Museum; private detail"));
             } else {
-                assert_eq!(body["tools"], json!([{"type":"web_search"}]));
+                let tool = if index == 1 {
+                    "web_search"
+                } else {
+                    "web_search_preview"
+                };
+                assert_eq!(body["tools"], json!([{"type":tool}]));
                 assert!(body.get("tool_choice").is_none());
                 assert_eq!(body["max_tool_calls"], 1);
                 assert!(
@@ -1900,6 +1915,16 @@ mod tests {
         let response = f.db.next_outbound()?.unwrap();
         assert_eq!(response.body["message_thread_id"], 7);
         assert_eq!(response.body["entities"][0]["url"], "https://example.com/");
+        assert_eq!(
+            response.body["helper_credit_estimate"]["nanodollars"],
+            10_400_000
+        );
+        let refunded: i64 = f.db.conn()?.query_row(
+            "SELECT count(*) FROM usage WHERE bucket='private' AND micros=0",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(refunded, 1);
         Ok(())
     }
 
@@ -1925,6 +1950,46 @@ mod tests {
             assert_eq!(item.body["text"], expected);
             assert!(item.body["message_thread_id"].is_null());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_research_holds_reply_if_both_tool_definitions_are_rejected() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let outputs = [
+            (200, json!({"results":[{"flagged":false}]})),
+            (
+                200,
+                json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"outcome\":\"search\",\"reason\":\"none\"}"}]}]}),
+            ),
+            (400, json!({"error":{"param":"tools"}})),
+            (400, json!({"error":{"param":"tools[0].type"}})),
+        ];
+        let server = mock_openai_with_status(&mut f.api, outputs, |i, _, body| {
+            if i >= 2 {
+                let tool = if i == 2 {
+                    "web_search"
+                } else {
+                    "web_search_preview"
+                };
+                assert_eq!(body["tools"], json!([{"type":tool}]));
+                assert_eq!(body["max_tool_calls"], 1);
+            }
+        })?;
+        f.db.ingest(&f.config, &[json!({"update_id":1,"message":comment(11,root(),"What does the latest research say?")})])?;
+        let job = f.db.job(JobLane::PublicComment)?.unwrap();
+        let error = public(&f.model(), &job).await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<Failure>()
+                .is_some_and(Failure::web_tool_rejected)
+        );
+        server.join().unwrap();
+        let drafts: i64 =
+            f.db.conn()?
+                .query_row("SELECT count(*) FROM drafts", [], |r| r.get(0))?;
+        assert_eq!(drafts, 0);
+        assert!(f.db.next_outbound()?.is_none());
         Ok(())
     }
 

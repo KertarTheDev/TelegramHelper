@@ -19,18 +19,28 @@ pub struct Failure {
     pub status: u16,
     pub delay: Option<u64>,
     pub code: &'static str,
+    request_id: Option<String>,
 }
+const WEB_TOOL_REJECTED: &str = "web tool definition rejected";
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.status == 0 {
             f.write_str(self.code)
         } else {
-            write!(f, "{} (HTTP {})", self.code, self.status)
+            write!(f, "{} (HTTP {})", self.code, self.status)?;
+            if let Some(id) = &self.request_id {
+                write!(f, " [request {id}]")?;
+            }
+            Ok(())
         }
     }
 }
 impl std::error::Error for Failure {}
 impl Failure {
+    pub fn web_tool_rejected(&self) -> bool {
+        matches!(self.status, 400 | 422) && self.code == WEB_TOOL_REJECTED
+    }
+
     pub fn definitely_rejected(&self) -> bool {
         matches!(
             self.status,
@@ -186,6 +196,7 @@ async fn transport(req: RequestBuilder) -> Result<reqwest::Response> {
             status: 0,
             delay: None,
             code: "network outcome unknown",
+            request_id: None,
         }) as _
     })
 }
@@ -215,6 +226,20 @@ async fn response(req: RequestBuilder) -> Result<Value> {
                 })
             })
         });
+    let request_id = if (200..300).contains(&status) {
+        None
+    } else {
+        resp.headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|id| {
+                id.strip_prefix("req_").is_some_and(|suffix| {
+                    (16..=64).contains(&suffix.len())
+                        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            })
+            .map(str::to_owned)
+    };
     let data = bounded(resp, 4 * 1024 * 1024).await?;
     let value: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
@@ -223,6 +248,7 @@ async fn response(req: RequestBuilder) -> Result<Value> {
             status,
             delay: value["parameters"]["retry_after"].as_u64().or(delay),
             code,
+            request_id,
         }));
     }
     if value.is_null() {
@@ -248,7 +274,7 @@ fn safe_rejection(status: u16, error: &Value) -> &'static str {
             Some("reasoning" | "reasoning.effort") => "model reasoning setting rejected",
             Some("text.format" | "text.format.schema") => "structured output setting rejected",
             Some("tools" | "tools[0]" | "tools.0" | "tools[0].type" | "tools.0.type") => {
-                "web tool definition rejected"
+                WEB_TOOL_REJECTED
             }
             Some("tools[0].external_web_access" | "tools.0.external_web_access") => {
                 "web tool live access setting rejected"
@@ -302,12 +328,13 @@ mod tests {
             let _ = stream.read(&mut request).unwrap();
             let body =
                 r#"{"error":{"code":"credit_balance_exhausted","message":"secret sentinel"}} "#;
-            write!(stream,"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nRetry-After: 7\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            write!(stream,"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nRetry-After: 7\r\nX-Request-Id: req_abcdef0123456789\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         });
         let failure = response(Client::new().get(format!("http://{address}/")))
             .await
             .unwrap_err();
         assert!(!failure.to_string().contains("sentinel"));
+        assert!(failure.to_string().contains("req_abcdef0123456789"));
         let failure = failure.downcast_ref::<Failure>().unwrap();
         assert_eq!(failure.code, "API credit exhausted");
         assert_eq!(failure.delay, Some(7));
