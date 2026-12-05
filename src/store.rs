@@ -1,0 +1,306 @@
+use crate::{Config, Result, now};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{path::PathBuf, time::Duration};
+
+#[derive(Clone)]
+pub struct Store(PathBuf);
+pub struct Job {
+    pub id: i64,
+    pub event: Value,
+    pub chat: i64,
+    pub message: i64,
+    pub root: i64,
+}
+pub struct Outbound {
+    pub id: i64,
+    pub method: String,
+    pub body: Value,
+    pub attempts: i64,
+}
+
+impl Store {
+    pub fn new(path: PathBuf) -> Result<Self> {
+        let this = Self(path);
+        let mut db = this.conn()?;
+        match db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? {
+            0 => {
+                db.execute_batch("PRAGMA journal_mode=WAL;")?;
+                let migration = db.transaction()?;
+                migration.execute_batch(include_str!("schema.sql"))?;
+                migration.commit()?;
+            }
+            1 => {}
+            _ => return Err("database schema is newer than this Helper build".into()),
+        }
+        let recovery = db.transaction()?;
+        recovery.execute_batch(
+            "UPDATE jobs SET status='failed',event='null' WHERE status='running';
+             UPDATE outbound SET status='uncertain' WHERE status='sending';
+             UPDATE reminders SET status='uncertain' WHERE status IN ('scheduled','sending')
+               AND EXISTS(SELECT 1 FROM outbound WHERE key='reminder:'||reminders.token AND status='uncertain');",
+        )?;
+        recovery.commit()?;
+        Ok(this)
+    }
+    pub fn conn(&self) -> Result<Connection> {
+        let db = Connection::open(&self.0)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "secure_delete", true)?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        Ok(db)
+    }
+    pub fn cursor(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn()?
+            .query_row(
+                "SELECT next FROM cursor WHERE seen>?1",
+                [now() - 6 * 86400],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn ingest(&self, cfg: &Config, updates: &[Value]) -> Result<()> {
+        let mut db = self.conn()?;
+        let tx = db.transaction()?;
+        if !updates.is_empty() {
+            tx.execute("DELETE FROM updates WHERE seen<?1", [now() - 6 * 86400])?;
+        }
+        let mut max_id = None;
+        for event in updates {
+            let Some(id) = event["update_id"].as_i64() else {
+                continue;
+            };
+            max_id = Some(max_id.map_or(id, |n: i64| n.max(id)));
+            if tx.execute(
+                "INSERT OR IGNORE INTO updates VALUES (?1,?2)",
+                params![id, now()],
+            )? == 0
+            {
+                continue;
+            }
+            if !event["callback_query"].is_null() {
+                let cb = &event["callback_query"];
+                if cb["from"]["id"] == cfg.owner_user_id
+                    && cb["message"]["chat"]["id"] == cfg.owner_chat_id
+                    && cb["message"]["chat"]["type"] == "private"
+                {
+                    tx.execute("INSERT INTO jobs(lane, event, chat, message, root, created) VALUES (2,?1,?2,0,0,?3)",params![event.to_string(),cfg.owner_chat_id,now()])?;
+                }
+                continue;
+            }
+            let membership = &event["my_chat_member"];
+            if cfg.public_enabled
+                && membership["chat"]["id"] == cfg.discussion_id
+                && matches!(
+                    membership["new_chat_member"]["status"].as_str(),
+                    Some("left" | "kicked" | "restricted")
+                )
+            {
+                dm(
+                    &tx,
+                    cfg,
+                    &format!("membership-{id}"),
+                    0,
+                    "Telegram reported that Helper's discussion-group membership or permissions changed. Check that it can still read comments and send replies.",
+                )?;
+            }
+            let edited = !event["edited_message"].is_null();
+            let msg = if edited {
+                &event["edited_message"]
+            } else {
+                &event["message"]
+            };
+            let (Some(chat), Some(mid)) = (msg["chat"]["id"].as_i64(), msg["message_id"].as_i64())
+            else {
+                continue;
+            };
+            if msg["via_bot"].is_object() {
+                continue;
+            }
+            if msg["chat"]["type"] == "private"
+                && chat == cfg.owner_chat_id
+                && msg["from"]["id"] == cfg.owner_user_id
+                && !edited
+            {
+                let control = msg["text"].as_str().is_some_and(|text| {
+                    matches!(
+                        text,
+                        "/pause" | "/resume" | "/status" | "/review" | "/reminders"
+                    )
+                });
+                tx.execute("INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,0,?5)",params![if control {2}else{0},event.to_string(),chat,mid,now()])?;
+                continue;
+            }
+            if !cfg.public_enabled || chat != cfg.discussion_id {
+                continue;
+            }
+            let text = |m: &Value| {
+                m["text"]
+                    .as_str()
+                    .or_else(|| m["caption"].as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(4000)
+                    .collect::<String>()
+            };
+            if verified_root(msg, cfg.channel_id) {
+                let content = text(msg);
+                tx.execute("INSERT INTO threads VALUES(?1,?2,?3,?4) ON CONFLICT(chat,message) DO UPDATE SET text=excluded.text,seen=excluded.seen",params![chat,mid,content,now()])?;
+                if edited {
+                    invalidate(&tx, chat, mid, "root")?;
+                }
+                continue;
+            }
+            if msg["from"]["is_bot"] == true && msg["sender_chat"].is_null() {
+                continue;
+            }
+            let parent = &msg["reply_to_message"];
+            if parent["from"]["is_bot"] == true && !verified_root(parent, cfg.channel_id) {
+                continue;
+            }
+            let Some(pid) = parent["message_id"].as_i64() else {
+                continue;
+            };
+            if verified_root(parent, cfg.channel_id) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO threads VALUES(?1,?2,?3,?4)",
+                    params![chat, pid, text(parent), now()],
+                )?;
+            }
+            let root = tx.query_row("SELECT message FROM threads WHERE chat=?1 AND message=?2 UNION ALL SELECT root FROM comments WHERE chat=?1 AND message=?2 LIMIT 1",params![chat,pid],|r|r.get::<_,i64>(0)).optional()?;
+            let Some(root) = root else { continue };
+            let original = msg["text"].as_str().unwrap_or("");
+            let fingerprint = crate::fingerprint(original);
+            let previous = tx
+                .query_row(
+                    "SELECT fingerprint FROM comments WHERE chat=?1 AND message=?2",
+                    params![chat, mid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if previous.as_deref() == Some(&fingerprint) {
+                continue;
+            }
+            let bounded = original.chars().take(4001).collect::<String>();
+            tx.execute("INSERT INTO comments VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(chat,message) DO UPDATE SET text=excluded.text,fingerprint=excluded.fingerprint,seen=excluded.seen,parent=excluded.parent",params![chat,mid,root,bounded,fingerprint,now(),pid])?;
+            invalidate(&tx, chat, mid, "message")?;
+            if edited {
+                invalidate(&tx, chat, mid, "parent")?;
+            }
+            if edited
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM outbound WHERE key=?1 AND status='sent')",
+                    [format!("reply:{chat}:{mid}")],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                dm(
+                    &tx,
+                    cfg,
+                    &format!("post-answer-edit:{chat}:{mid}:{fingerprint}"),
+                    1,
+                    &format!(
+                        "A comment Helper already answered was edited. Review discussion {chat}, message {mid}."
+                    ),
+                )?;
+            }
+            if !original.is_empty() {
+                let waiting: i64 = tx.query_row(
+                    "SELECT count(*) FROM jobs WHERE lane=1 AND status='queued'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if waiting >= 150 {
+                    dm(
+                        &tx,
+                        cfg,
+                        &format!("intake-capacity:{}", now() / 3600),
+                        1,
+                        "Helper's public intake queue is full. Some new comments were skipped.",
+                    )?;
+                    continue;
+                }
+                let mut item = json!({"text":bounded,"fingerprint":fingerprint,"sender":msg["sender_chat"]["id"].as_i64().or(msg["from"]["id"].as_i64()).unwrap_or(0)});
+                item["oversized"] = json!(bounded.chars().count() > 4000);
+                tx.execute("INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(1,?1,?2,?3,?4,?5)",params![item.to_string(),chat,mid,root,now()])?;
+            }
+        }
+        if let Some(id) = max_id {
+            tx.execute("INSERT INTO cursor VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET next=excluded.next,seen=excluded.seen",params![id+1,now()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn job(&self, lane: i64) -> Result<Option<Job>> {
+        Ok(self.conn()?.query_row(
+            "UPDATE jobs SET status='running' WHERE id=(SELECT id FROM jobs WHERE lane=?1 AND status='queued' ORDER BY id LIMIT 1) RETURNING id,event,chat,message,root",
+            [lane], |r| {
+                let value:String = r.get(1)?;
+                Ok(Job{id:r.get(0)?,event:serde_json::from_str(&value).unwrap_or(Value::Null),chat:r.get(2)?,message:r.get(3)?,root:r.get(4)?})
+            }).optional()?)
+    }
+    pub fn finish(&self, id: i64, failed: bool) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE jobs SET status=?2,event='null' WHERE id=?1",
+            params![id, if failed { "failed" } else { "done" }],
+        )?;
+        Ok(())
+    }
+    pub fn next_outbound(&self) -> Result<Option<Outbound>> {
+        Ok(self.conn()?.query_row(
+            "UPDATE outbound SET status='sending',attempts=attempts+1 WHERE id=(SELECT id FROM outbound WHERE status='queued' AND due<=?1 ORDER BY priority,id LIMIT 1) RETURNING id,method,body,attempts",
+            [now()], |r| {
+                let raw:String=r.get(2)?;
+                Ok(Outbound{id:r.get(0)?,method:r.get(1)?,body:serde_json::from_str(&raw).unwrap_or(Value::Null),attempts:r.get(3)?})
+            }).optional()?)
+    }
+    pub fn purge(&self) -> Result<()> {
+        self.conn()?.execute_batch(
+            "DELETE FROM updates WHERE seen<unixepoch()-518400;
+             UPDATE drafts SET status='expired', body='' WHERE expires<=unixepoch() AND status='pending';
+             UPDATE jobs SET status='failed',event='null' WHERE status='queued' AND created<unixepoch()-3600;
+             DELETE FROM jobs WHERE created<unixepoch()-2592000;
+             UPDATE drafts SET body='' WHERE created<unixepoch()-604800;
+             UPDATE cases SET excerpt='' WHERE created<unixepoch()-604800;
+             UPDATE outbound SET body='null' WHERE due<unixepoch()-604800 AND status NOT IN ('sending','queued');
+             UPDATE threads SET text='' WHERE seen<unixepoch()-604800 AND text!='';
+             UPDATE comments SET text='' WHERE seen<unixepoch()-604800 AND text!='';
+             DELETE FROM threads WHERE seen<unixepoch()-2592000;
+             DELETE FROM comments WHERE seen<unixepoch()-2592000;
+             DELETE FROM cases WHERE created<unixepoch()-2592000;
+             DELETE FROM drafts WHERE created<unixepoch()-2592000;
+             DELETE FROM outbound WHERE due<unixepoch()-2592000 AND status NOT IN ('sending','queued');
+             DELETE FROM reminders WHERE due<unixepoch()-2592000 AND status NOT IN ('scheduled','sending');
+             DELETE FROM usage WHERE created<unixepoch()-2592000 AND period_end<=unixepoch();
+             DELETE FROM notices WHERE created<unixepoch()-2592000;"
+        )?;
+        Ok(())
+    }
+}
+fn invalidate(db: &Connection, chat: i64, id: i64, field: &str) -> Result<()> {
+    // Field names are internal column constants.
+    db.execute(&format!("UPDATE outbound SET status='cancelled' WHERE status='queued' AND key IN (SELECT 'reply:'||chat||':'||message FROM drafts WHERE chat=?1 AND {field}=?2 AND status='approved')"),params![chat,id])?;
+    db.execute(&format!("UPDATE drafts SET status='stale' WHERE chat=?1 AND {field}=?2 AND status IN ('pending','approved')"),params![chat,id])?;
+    if field != "parent" {
+        db.execute(&format!("UPDATE jobs SET status='stale',event='null' WHERE chat=?1 AND {field}=?2 AND status='queued' AND lane=1"),params![chat,id])?;
+    }
+    Ok(())
+}
+pub fn verified_root(value: &Value, channel: i64) -> bool {
+    value["is_automatic_forward"] == true
+        && value["forward_origin"]["type"] == "channel"
+        && value["forward_origin"]["chat"]["id"] == channel
+}
+pub fn send(db: &Connection, key: &str, priority: i64, body: &Value) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO outbound(key,priority,method,body,due) VALUES(?1,?2,'sendMessage',?3,?4)",params![key,priority,body.to_string(),now()])?;
+    Ok(())
+}
+pub fn dm(db: &Connection, c: &Config, key: &str, priority: i64, text: &str) -> Result<()> {
+    send(
+        db,
+        key,
+        priority,
+        &json!({"chat_id":c.owner_chat_id,"text":text,"link_preview_options":{"is_disabled":true}}),
+    )
+}

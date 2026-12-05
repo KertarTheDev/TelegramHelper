@@ -1,0 +1,23 @@
+owner_user_id = 0
+owner_chat_id = 0
+channel_id = 0
+discussion_id = 0
+public_enabled = false
+# Set this to the owner’s IANA time zone on the deployment host.
+timezone = "UTC"
+# UTC timestamps. Replace both with your actual verified grant period.
+period_start = 0
+period_end = 0
+private_cents = 1500
+public_cents = 700
+classification_cents = 300
+
+# Optional overrides must use an implemented model and pricing profile.
+intent_model = "gpt-6-luna"
+context_model = "gpt-6-luna"
+research_model = "gpt-6.1-terra"
+private_model = "gpt-6.2-sol"
+vision_model = "gpt-6.1-terra"
+transcribe_model = "gpt-transcribe"
+extract_model = "gpt-6-luna"
+moderation_model = "omni-moderation-latest"

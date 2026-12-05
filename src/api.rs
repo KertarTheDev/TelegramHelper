@@ -1,0 +1,251 @@
+use crate::{Config, Result};
+use reqwest::{Client, RequestBuilder};
+use serde_json::{Value, json};
+use std::{
+    fmt,
+    time::{Duration, SystemTime},
+};
+
+#[derive(Clone)]
+pub struct Api {
+    client: Client,
+    telegram: String,
+    openai: String,
+    openai_base: String,
+}
+#[derive(Debug)]
+pub struct Failure {
+    pub status: u16,
+    pub delay: Option<u64>,
+    pub code: &'static str,
+}
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (HTTP {})", self.code, self.status)
+    }
+}
+impl std::error::Error for Failure {}
+
+impl Api {
+    pub fn new(telegram: String, openai: String) -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Self {
+            client,
+            telegram,
+            openai,
+            openai_base: "https://api.openai.com/v1".into(),
+        })
+    }
+    pub async fn tg(&self, method: &str, payload: Value) -> Result<Value> {
+        let req = self
+            .client
+            .post(format!(
+                "https://api.telegram.org/bot{}/{method}",
+                self.telegram
+            ))
+            .json(&payload);
+        let result = response(req).await?;
+        if result["ok"] != true {
+            return Err("invalid Telegram response".into());
+        }
+        Ok(result["result"].clone())
+    }
+    pub async fn oa(&self, endpoint: &str, payload: Value) -> Result<Value> {
+        response(
+            self.client
+                .post(format!("{}/{endpoint}", self.openai_base))
+                .bearer_auth(&self.openai)
+                .json(&payload),
+        )
+        .await
+    }
+    #[cfg(test)]
+    pub fn use_mock_openai(&mut self, base: String) {
+        self.openai_base = base;
+    }
+    pub async fn check_telegram(&self) -> Result<()> {
+        self.tg("getMe", json!({})).await?;
+        let webhook = self.tg("getWebhookInfo", json!({})).await?;
+        if webhook["url"].as_str() != Some("") {
+            return Err("remove the configured Telegram webhook before polling".into());
+        }
+        Ok(())
+    }
+    pub async fn doctor(&self, c: &Config) -> Result<()> {
+        if c.public_enabled {
+            let me = self.tg("getMe", json!({})).await?;
+            let group = self
+                .tg("getChat", json!({"chat_id":c.discussion_id}))
+                .await?;
+            if me["can_read_all_group_messages"] != true || group["linked_chat_id"] != c.channel_id
+            {
+                return Err("check Telegram group privacy and the linked channel IDs".into());
+            }
+        }
+        let models = [
+            &c.intent_model,
+            &c.context_model,
+            &c.research_model,
+            &c.private_model,
+            &c.vision_model,
+            &c.transcribe_model,
+            &c.extract_model,
+            &c.moderation_model,
+        ];
+        let mut distinct = std::collections::HashSet::new();
+        for model in models {
+            if !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || model.is_empty()
+            {
+                return Err("invalid model identifier".into());
+            }
+            if distinct.insert(model) {
+                response(
+                    self.client
+                        .get(format!("https://api.openai.com/v1/models/{model}"))
+                        .bearer_auth(&self.openai),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn download(&self, id: &str, cap: usize) -> Result<Vec<u8>> {
+        let f = self.tg("getFile", json!({"file_id":id})).await?;
+        if f["file_size"].as_u64().is_some_and(|n| n > cap as u64) {
+            return Err("media exceeds file limit".into());
+        }
+        let file = f["file_path"]
+            .as_str()
+            .filter(|p| {
+                !p.is_empty()
+                    && p.split('/').all(|part| {
+                        !part.is_empty()
+                            && part != ".."
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    })
+            })
+            .ok_or("invalid Telegram file path")?;
+        let req = self.client.get(format!(
+            "https://api.telegram.org/file/bot{}/{file}",
+            self.telegram
+        ));
+        let resp = transport(req).await?;
+        if !resp.status().is_success() {
+            return Err("Telegram media download rejected".into());
+        }
+        bounded(resp, cap).await
+    }
+    pub async fn transcribe(&self, model: &str, bytes: Vec<u8>) -> Result<Value> {
+        let audio = reqwest::multipart::Part::bytes(bytes)
+            .file_name("voice.ogg")
+            .mime_str("audio/ogg")?;
+        let form = reqwest::multipart::Form::new()
+            .text("model", model.to_owned())
+            .part("file", audio);
+        response(
+            self.client
+                .post("https://api.openai.com/v1/audio/transcriptions")
+                .bearer_auth(&self.openai)
+                .multipart(form),
+        )
+        .await
+    }
+}
+async fn transport(req: RequestBuilder) -> Result<reqwest::Response> {
+    req.send().await.map_err(|_| {
+        Box::new(Failure {
+            status: 0,
+            delay: None,
+            code: "network outcome unknown",
+        }) as _
+    })
+}
+async fn bounded(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "incomplete HTTP response")? {
+        if chunk.len() > cap.saturating_sub(bytes.len()) {
+            return Err("HTTP body exceeds limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+async fn response(req: RequestBuilder) -> Result<Value> {
+    let resp = transport(req).await?;
+    let status = resp.status().as_u16();
+    let delay = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.parse().ok().or_else(|| {
+                httpdate::parse_http_date(v).ok().map(|t| {
+                    t.duration_since(SystemTime::now())
+                        .unwrap_or_default()
+                        .as_secs()
+                })
+            })
+        });
+    let data = bounded(resp, 4 * 1024 * 1024).await?;
+    let value: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let code = match value["error"]["code"].as_str() {
+            Some(
+                "credit_balance_exhausted" | "api_key_spend_limit_exceeded" | "insufficient_quota",
+            ) => "API credit exhausted",
+            _ => "API rejected request",
+        };
+        return Err(Box::new(Failure {
+            status,
+            delay: value["parameters"]["retry_after"].as_u64().or(delay),
+            code,
+        }));
+    }
+    if value.is_null() {
+        return Err("invalid API response".into());
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn quota_failure_is_sanitized_and_retry_hint_is_parsed() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let body =
+                r#"{"error":{"code":"credit_balance_exhausted","message":"secret sentinel"}} "#;
+            write!(stream,"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nRetry-After: 7\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let failure = response(Client::new().get(format!("http://{address}/")))
+            .await
+            .unwrap_err();
+        assert!(!failure.to_string().contains("sentinel"));
+        let failure = failure.downcast_ref::<Failure>().unwrap();
+        assert_eq!(failure.code, "API credit exhausted");
+        assert_eq!(failure.delay, Some(7));
+        server.join().unwrap();
+        Ok(())
+    }
+}

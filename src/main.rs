@@ -1,0 +1,174 @@
+mod api;
+mod app;
+mod model;
+mod store;
+
+use chrono::Utc;
+use chrono_tz::Tz;
+use fs2::FileExt;
+use serde::Deserialize;
+use std::{error::Error, fs, path::PathBuf};
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Config {
+    owner_user_id: i64,
+    owner_chat_id: i64,
+    channel_id: i64,
+    discussion_id: i64,
+    public_enabled: bool,
+    timezone: Tz,
+    period_start: i64,
+    period_end: i64,
+    private_cents: i64,
+    public_cents: i64,
+    classification_cents: i64,
+    intent_model: String,
+    context_model: String,
+    research_model: String,
+    private_model: String,
+    vision_model: String,
+    transcribe_model: String,
+    extract_model: String,
+    moderation_model: String,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            owner_user_id: 0,
+            owner_chat_id: 0,
+            channel_id: 0,
+            discussion_id: 0,
+            public_enabled: false,
+            timezone: chrono_tz::UTC,
+            period_start: 0,
+            period_end: 0,
+            private_cents: 1500,
+            public_cents: 700,
+            classification_cents: 300,
+            intent_model: "gpt-6-luna".into(),
+            context_model: "gpt-6-luna".into(),
+            research_model: "gpt-6.1-terra".into(),
+            private_model: "gpt-6.2-sol".into(),
+            vision_model: "gpt-6.1-terra".into(),
+            transcribe_model: "gpt-transcribe".into(),
+            extract_model: "gpt-6-luna".into(),
+            moderation_model: "omni-moderation-latest".into(),
+        }
+    }
+}
+impl Config {
+    fn validate(&self) -> Result<()> {
+        let caps = [
+            self.private_cents,
+            self.public_cents,
+            self.classification_cents,
+        ];
+        if self.owner_user_id <= 0
+            || self.owner_chat_id <= 0
+            || self.period_end <= self.period_start
+            || caps.iter().any(|n| !(0..=2500).contains(n))
+            || caps.iter().sum::<i64>() > 2500
+            || (self.public_enabled
+                && (self.channel_id >= 0
+                    || self.discussion_id >= 0
+                    || self.channel_id == self.discussion_id))
+        {
+            return Err(
+                "invalid owner, public chat, credit period, or budget configuration".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn now() -> i64 {
+    Utc::now().timestamp()
+}
+fn path(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default.into())
+}
+fn secret(name: &str) -> Result<String> {
+    let dir = path("HELPER_SECRETS_DIR", "/run/secrets");
+    let value = fs::read_to_string(dir.join(name))
+        .map_err(|_| format!("cannot read credential file {name}"))?;
+    let value = value.trim();
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b))
+    {
+        return Err(format!("invalid credential file {name}").into());
+    }
+    Ok(value.into())
+}
+fn nonce() -> Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "secure randomness unavailable")?;
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = entry().await {
+        eprintln!("helper: {err}");
+        std::process::exit(1);
+    }
+}
+async fn entry() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let discover = args.first().is_some_and(|a| a == "discover");
+    let api = api::Api::new(
+        secret("telegram_bot_token")?,
+        if discover {
+            String::new()
+        } else {
+            secret("openai_api_key")?
+        },
+    )?;
+    api.check_telegram().await?;
+    let data = path("HELPER_DATA_DIR", "/var/lib/helper");
+    fs::create_dir_all(&data)?;
+    if args.first().is_none_or(|s| s == "run" || s == "discover") {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data.join("poller.lock"))?;
+        FileExt::try_lock_exclusive(&lock)
+            .map_err(|_| "stop the active poller before running this command")?;
+        if discover {
+            return app::discover(&api, args.get(1).map(String::as_str)).await;
+        }
+        let cfg = load_config()?;
+        let db = store::Store::new(data.join("helper.sqlite3"))?;
+        return app::run(api, cfg, db).await;
+    }
+    if args.as_slice() == ["doctor"] {
+        let cfg = load_config()?;
+        api.doctor(&cfg).await?;
+        println!("Telegram and OpenAI checks passed");
+        return Ok(());
+    }
+    Err("usage: helper [run|doctor|discover owner|discover public]".into())
+}
+fn load_config() -> Result<Config> {
+    let raw = fs::read_to_string(path("HELPER_CONFIG", "/etc/helper/config.toml"))?;
+    let cfg: Config = toml::from_str(&raw).map_err(|_| "invalid Helper TOML configuration")?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn fingerprint(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()))
+    }
+}

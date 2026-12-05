@@ -1,0 +1,12 @@
+name: Rust
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+      - run: cargo +1.100.1 fmt --check
+      - run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.100.1 test --locked
+      - run: docker build .

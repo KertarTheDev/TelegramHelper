@@ -1,0 +1,17 @@
+.git
+.agents
+.aws
+.codex
+.env
+secrets
+data
+config.toml
+target
+.env.*
+config.local.toml
+**/*.sqlite*
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.key
+**/*.pem

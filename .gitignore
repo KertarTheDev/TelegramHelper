@@ -1,0 +1,16 @@
+/target/
+/config.toml
+/secrets/
+/data/
+*.sqlite*
+/.agents/
+/.aws/
+/.codex/
+.env
+.env.*
+/config.local.toml
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.pem
