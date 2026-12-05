@@ -20,4 +20,4 @@ cd TelegramHelper
 
 Teste zuerst den Privatchat mit `/help`. Die öffentliche Diskussion kannst du später aktivieren. Der Bot nutzt Telegram-Long-Polling und benötigt keine eingehenden Ports.
 
-[Einrichtungsanleitung auf Englisch](../setup.md) · [Projektdokumentation](../README.md)
+[Einrichtungsanleitung](../setup/de.md) · [Projektdokumentation](../README.md)

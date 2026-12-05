@@ -20,4 +20,4 @@ cd TelegramHelper
 
 Commencez par la discussion privée et envoyez `/help` pour vérifier que le bot répond. Vous pourrez activer la discussion publique ensuite. Le bot récupère les mises à jour de Telegram par interrogation longue et ne nécessite aucun port entrant.
 
-[Guide de configuration en anglais](../setup.md) · [Documentation du projet](../README.md)
+[Guide de configuration](../setup/fr.md) · [Documentation du projet](../README.md)

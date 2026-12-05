@@ -20,4 +20,4 @@ cd TelegramHelper
 
 先在私人對話中傳送 `/help`，確認機器人會回覆。日後可以再啟用公開討論。機器人透過長輪詢取得 Telegram 更新，無須開放入站連接埠。
 
-[英文設定指南](../setup.md) · [專案文件](../README.md)
+[設定指南](../setup/zh-TW.md) · [專案文件](../README.md)

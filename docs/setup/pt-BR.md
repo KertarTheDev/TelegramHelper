@@ -1,0 +1,66 @@
+# Configurar o Helper
+
+[English](../setup.md) · [Outros idiomas](../../README.md#languages)
+
+O Helper roda com Docker Compose em um servidor Linux sempre ligado. Use uma conta sem privilégios de root com acesso a um daemon Docker sem remapeamento de UID. Permita HTTPS de saída para Telegram e OpenAI. Não são necessárias regras de entrada.
+
+## Registrar o bot no Telegram
+
+1. Abra o BotFather e envie `/newbot`. Escolha um nome de exibição e um nome de usuário disponível que termine em bot. Comece com um bot de teste. Salve o token no gerenciador de senhas, abra a conversa privada com o bot e envie `/start`. [BotFather](https://t.me/BotFather) [Telegram](https://core.telegram.org/bots/tutorial)
+2. Vincule um grupo nos ajustes de discussão do canal de teste. Use `/setprivacy` no BotFather para desativar a privacidade de grupos. Adicione o bot como membro comum autorizado a enviar mensagens. Se já fazia parte do grupo, remova e adicione novamente após a mudança. Mantenha desativados o modo convidado e a comunicação entre bots. [Telegram](https://core.telegram.org/bots/features#privacy-mode)
+
+## Obter uma chave da OpenAI
+
+1. Escolha uma organização da API e confirme o orçamento e o período de cobrança. Se usar créditos de assinatura, resgate o benefício em ChatGPT **Configurações → Cobrança** e confira o saldo e a validade na cobrança da API. [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
+2. Crie o projeto **Helper** e, em **Membros**, a conta de serviço `helper-bot`. Salve a chave do projeto quando ela aparecer. Autorize Responses, Moderation, Audio Transcriptions e leitura de modelos para `doctor`. Se disponível, imponha um limite de US$ 25 ao projeto. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+3. Confira se a organização tem créditos comprados separadamente ou recarga automática. O Helper contabiliza seu próprio uso estimado dentro da parcela do crédito concedido.
+
+## Fornecer as credenciais e iniciar em privado
+
+Execute os comandos no Bash, a partir da pasta do projeto. Exporte as três configurações em cada nova sessão de implantação. Mantenha os dados e as credenciais fora do contexto de compilação do Docker.
+
+```bash
+export HELPER_HOME="$HOME/.config/helper"
+export HELPER_UID="$(id -u)"
+export HELPER_GID="$(id -g)"
+(
+  set -eu
+  set -o noclobber
+  umask 077
+  install -d -m 700 "$HELPER_HOME/secrets" "$HELPER_HOME/data"
+  read -rs -p 'Telegram bot token: ' helper_tg
+  printf '\n'
+  test -n "$helper_tg"
+  printf '%s\n' "$helper_tg" > "$HELPER_HOME/secrets/telegram_bot_token"
+  read -rs -p 'OpenAI project key: ' helper_oa
+  printf '\n'
+  test -n "$helper_oa"
+  printf '%s\n' "$helper_oa" > "$HELPER_HOME/secrets/openai_api_key"
+)
+cp -n config.example.toml "$HELPER_HOME/config.toml"
+docker compose build helper
+docker compose run --rm --no-deps helper discover owner
+```
+
+O contêiner monta as credenciais somente para leitura em `/run/secrets`. Envie o código de verificação no chat privado do bot e informe os IDs numéricos do proprietário na configuração. Use segundos Unix em `period_start` e `period_end` para o período verificado, informe o fuso IANA (padrão UTC) e mantenha `public_enabled = false`. Os três limites estão em centavos de dólar americano e somam no máximo 2.500. Reduza-os se o saldo for menor. O exemplo de configuração mostra os campos opcionais de modelos. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+
+```bash
+docker compose run --rm --no-deps helper doctor
+docker compose up -d helper
+docker compose logs --tail=50 helper
+```
+
+Envie uma pergunta escrita, uma foto e um áudio. Confirme um lembrete de teste, reinicie o Helper e verifique a entrega no chat privado. Use `/remind task and date/time` para esclarecer os detalhes e `/reminders` para listar ou cancelar lembretes.
+
+## Ativar a discussão pública
+
+1. Pare o Helper e execute `docker compose run --rm --no-deps helper discover public`. Publique o código de verificação no canal de teste. O comando consome atualizações ao buscar o código. Use-o antes de iniciar o monitoramento normal e mantenha a interrupção breve.
+2. Verifique e informe os IDs do canal e do grupo. Defina `public_enabled = true`, repita `doctor` e inicie o serviço. No grupo de teste, verifique comentários comuns, respostas encadeadas, aprovação exclusiva do proprietário, citações e alertas privados.
+3. Informe a comunidade de teste sobre o processamento automático. Use `/pause` e `/resume` para controlar a publicação, `/review` para rascunhos e sinalizações e `/status` para incidentes de processamento ou entrega. A moderação continua durante a pausa.
+
+## Recuperação e manutenção
+
+- Confira as entregas incertas no Telegram antes de intervir. O Helper não as reenvia automaticamente. Lembretes pendentes sobrevivem à reinicialização. Uma interrupção de 24 horas pode fazer a API de bots perder atualizações sem recuperação.
+- Para um backup consistente, pare o contêiner, copie o banco SQLite com os arquivos correspondentes `-wal` e `-shm` para um local protegido e reinicie. Restaure o conjunto com o serviço parado e execute `doctor` e um teste privado. Aplique o prazo local de retenção aos backups.
+- Para trocar uma credencial, substitua o arquivo protegido com permissão 0600 e recrie o contêiner com `docker compose up -d --force-recreate helper`. Revogue a chave antiga da OpenAI após conferir a nova. O BotFather pode substituir um token comprometido.
+- Verifique o build Rust com `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` e `cargo test --locked`.

@@ -20,4 +20,4 @@ cd TelegramHelper
 
 Önce özel sohbette `/help` göndererek botun yanıt verdiğini doğrulayın. Herkese açık tartışmayı daha sonra etkinleştirebilirsiniz. Bot, Telegram güncellemelerini uzun yoklamayla aldığı için gelen bağlantılar için port açmanız gerekmez.
 
-[İngilizce kurulum kılavuzu](../setup.md) · [Proje belgeleri](../README.md)
+[Kurulum kılavuzu](../setup/tr.md) · [Proje belgeleri](../README.md)

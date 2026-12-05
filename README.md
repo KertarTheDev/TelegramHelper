@@ -45,5 +45,4 @@ and needs no inbound ports.
 [Tiếng Việt](docs/readme/vi.md) · [简体中文](docs/readme/zh-CN.md) ·
 [繁體中文](docs/readme/zh-TW.md)
 
-The translations cover the project overview and getting started. The detailed
-setup guide is in English.
+Every language above includes the project overview and complete setup guide.

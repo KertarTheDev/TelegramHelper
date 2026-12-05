@@ -20,4 +20,4 @@ cd TelegramHelper
 
 Hãy gửi `/help` trong cuộc trò chuyện riêng để kiểm tra bot có trả lời không. Bạn có thể bật thảo luận công khai sau. Bot nhận cập nhật Telegram bằng long polling, nên không cần mở cổng cho kết nối đến.
 
-[Hướng dẫn thiết lập bằng tiếng Anh](../setup.md) · [Tài liệu dự án](../README.md)
+[Hướng dẫn thiết lập](../setup/vi.md) · [Tài liệu dự án](../README.md)

@@ -20,4 +20,4 @@ cd TelegramHelper
 
 Comece pela conversa privada e envie `/help` para verificar se o bot responde. Você pode ativar a discussão pública mais tarde. O bot usa long polling do Telegram e dispensa portas de entrada.
 
-[Guia de configuração em inglês](../setup.md) · [Documentação do projeto](../README.md)
+[Guia de configuração](../setup/pt-BR.md) · [Documentação do projeto](../README.md)

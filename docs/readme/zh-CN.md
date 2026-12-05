@@ -20,4 +20,4 @@ cd TelegramHelper
 
 先在私聊中发送 `/help`，确认机器人能够回复。公开讨论功能可以稍后启用。机器人通过长轮询获取 Telegram 更新，无需开放入站端口。
 
-[英文设置指南](../setup.md) · [项目文档](../README.md)
+[设置指南](../setup/zh-CN.md) · [项目文档](../README.md)

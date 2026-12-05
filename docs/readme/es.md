@@ -20,4 +20,4 @@ cd TelegramHelper
 
 Empieza por el chat privado y envía `/help` para comprobar que responde. Puedes activar la discusión pública más adelante. El bot usa sondeo largo de Telegram y no necesita puertos de entrada.
 
-[Guía de configuración en inglés](../setup.md) · [Documentación del proyecto](../README.md)
+[Guía de configuración](../setup/es.md) · [Documentación del proyecto](../README.md)

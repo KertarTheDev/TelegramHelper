@@ -1,0 +1,66 @@
+# Helper のセットアップ
+
+[English](../setup.md) · [他の言語](../../README.md#languages)
+
+Helper は常時稼働の Linux サーバーで Docker Compose を使って動作します。UID の再マッピングを行わない Docker デーモンにアクセスできる非 root アカウントを使用します。Telegram と OpenAI への送信 HTTPS を許可してください。受信側のネットワーク規則は不要です。
+
+## Telegram ボットの登録
+
+1. BotFather を開いて `/newbot` を送信します。表示名と、末尾が bot の未使用ユーザー名を選びます。まずは専用のテスト用ボットで始めてください。トークンをパスワードマネージャーに保存し、ボットとの個別チャットを開いて `/start` を送信します。 [BotFather](https://t.me/BotFather) [Telegram](https://core.telegram.org/bots/tutorial)
+2. テストチャンネルのディスカッション設定からグループを関連付けます。BotFather で `/setprivacy` を使い、グループのプライバシーモードをオフにします。発言できる一般メンバーとしてボットを追加します。設定変更時にすでに参加していた場合は、いったん削除して追加し直してください。ゲストモードとボット間通信はオフのままにします。 [Telegram](https://core.telegram.org/bots/features#privacy-mode)
+
+## OpenAI キーの取得
+
+1. API 組織を選択し、予算と請求期間を確認します。サブスクリプションの API クレジットを利用する場合は、ChatGPT の **設定 → 請求** から特典を受け取り、API の請求設定で残高と有効期限を確認します。 [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
+2. **Helper** プロジェクトを作成し、**メンバー**からサービスアカウント `helper-bot` を作ります。表示されたプロジェクトキーを保存します。Responses、Moderation、Audio Transcriptions と、`doctor` が使うモデルの読み取りを許可します。利用できる場合は強制適用される 25 米ドルのプロジェクト上限を設定します。 [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+3. 別途購入したクレジットや自動チャージの有無を確認します。Helper は割り当てられたクレジット枠に対し、推定使用額を計上します。
+
+## 認証情報を設定して個別チャットを始める
+
+プロジェクトディレクトリで Bash を使い、次のコマンドを実行します。新しいデプロイ用シェルごとに 3 つの設定をエクスポートしてください。データと認証情報はビルドコンテキストの外に置きます。
+
+```bash
+export HELPER_HOME="$HOME/.config/helper"
+export HELPER_UID="$(id -u)"
+export HELPER_GID="$(id -g)"
+(
+  set -eu
+  set -o noclobber
+  umask 077
+  install -d -m 700 "$HELPER_HOME/secrets" "$HELPER_HOME/data"
+  read -rs -p 'Telegram bot token: ' helper_tg
+  printf '\n'
+  test -n "$helper_tg"
+  printf '%s\n' "$helper_tg" > "$HELPER_HOME/secrets/telegram_bot_token"
+  read -rs -p 'OpenAI project key: ' helper_oa
+  printf '\n'
+  test -n "$helper_oa"
+  printf '%s\n' "$helper_oa" > "$HELPER_HOME/secrets/openai_api_key"
+)
+cp -n config.example.toml "$HELPER_HOME/config.toml"
+docker compose build helper
+docker compose run --rm --no-deps helper discover owner
+```
+
+コンテナは認証情報を `/run/secrets` に読み取り専用でマウントします。表示された確認コードをボットとの個別チャットに送り、表示されたオーナーの数値 ID を設定に入力します。確認した対象期間の `period_start` と `period_end` を Unix 秒で指定し、IANA タイムゾーン（既定は UTC）を設定し、`public_enabled = false` のままにします。3 つの上限は米セントで、合計は最大 2,500 です。残高が少なければ減らしてください。任意のモデル設定項目は設定例にあります。 [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+
+```bash
+docker compose run --rm --no-deps helper doctor
+docker compose up -d helper
+docker compose logs --tail=50 helper
+```
+
+テキストの質問、写真、音声メッセージを送ります。テスト用リマインダーを確認し、Helper を再起動して個別チャットで受信を確認します。内容の補足には `/remind task and date/time`、保留中の確認と取り消しには `/reminders` を使います。
+
+## 公開ディスカッションを有効にする
+
+1. Helper を停止して `docker compose run --rm --no-deps helper discover public` を実行します。表示された検証コードをテストチャンネルの投稿として公開します。コードを探す間に更新を消費するので、通常の監視を開始する前に実行し、停止時間を短くしてください。
+2. 表示されたチャンネルとグループの ID を確認し、設定に入力します。`public_enabled = true` に設定し、`doctor` を再実行してサービスを開始します。実際のチャンネルを使う前に、テストグループで通常コメント、入れ子の返信、オーナーのみの承認、引用、個別通知を確認します。
+3. パイロット参加者に自動処理を知らせます。公開の制御には `/pause` と `/resume`、下書きと報告の確認には `/review`、処理や配信の障害の確認には `/status` を使います。公開を一時停止してもモデレーションは続きます。
+
+## 復旧と保守
+
+- 配信が不明なメッセージは手動操作の前に Telegram で確認してください。Helper は自動再送しません。保留中のリマインダーは再起動後も残ります。ポーリングが 24 時間途切れると、Bot API から復元できない更新が発生する可能性があります。
+- バックアップではコンテナを停止し、SQLite データベースと対応する `-wal`、`-shm` ファイルを保護された場所にまとめてコピーし、再起動します。復元時も停止して同じ組み合わせのファイルを戻し、`doctor` と個別チャットを確認します。保存期限はローカルの保持方針に従います。
+- 認証情報を変更するには権限 0600 のファイルを置き換え、`docker compose up -d --force-recreate helper` でコンテナを作り直します。新しい OpenAI キーを確認してから古いキーを無効にします。漏えいしたボットのトークンは BotFather で再発行できます。
+- `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` を実行して Rust のビルドを検証します。

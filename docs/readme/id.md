@@ -20,4 +20,4 @@ cd TelegramHelper
 
 Mulai dari percakapan pribadi dan kirim `/help` untuk memastikan bot merespons. Diskusi publik dapat diaktifkan nanti. Bot menggunakan long polling Telegram dan tidak memerlukan port masuk.
 
-[Panduan penyiapan dalam bahasa Inggris](../setup.md) · [Dokumentasi proyek](../README.md)
+[Panduan penyiapan](../setup/id.md) · [Dokumentasi proyek](../README.md)
