@@ -21,10 +21,22 @@ pub struct Failure {
 }
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (HTTP {})", self.code, self.status)
+        if self.status == 0 {
+            f.write_str(self.code)
+        } else {
+            write!(f, "{} (HTTP {})", self.code, self.status)
+        }
     }
 }
 impl std::error::Error for Failure {}
+impl Failure {
+    pub fn definitely_rejected(&self) -> bool {
+        matches!(
+            self.status,
+            400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429
+        )
+    }
+}
 
 impl Api {
     pub fn new(telegram: String, openai: String) -> Result<Self> {
@@ -200,12 +212,7 @@ async fn response(req: RequestBuilder) -> Result<Value> {
     let data = bounded(resp, 4 * 1024 * 1024).await?;
     let value: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
-        let code = match value["error"]["code"].as_str() {
-            Some(
-                "credit_balance_exhausted" | "api_key_spend_limit_exceeded" | "insufficient_quota",
-            ) => "API credit exhausted",
-            _ => "API rejected request",
-        };
+        let code = safe_rejection(status, &value["error"]);
         return Err(Box::new(Failure {
             status,
             delay: value["parameters"]["retry_after"].as_u64().or(delay),
@@ -216,6 +223,37 @@ async fn response(req: RequestBuilder) -> Result<Value> {
         return Err("invalid API response".into());
     }
     Ok(value)
+}
+
+fn safe_rejection(status: u16, error: &Value) -> &'static str {
+    match error["code"].as_str() {
+        Some(
+            "credit_balance_exhausted" | "api_key_spend_limit_exceeded" | "insufficient_quota",
+        ) => return "API credit exhausted",
+        Some("model_not_found") => return "model unavailable to this project",
+        Some("context_length_exceeded") => return "model context limit exceeded",
+        Some("invalid_json_schema") => return "structured output schema rejected",
+        _ => {}
+    }
+    match status {
+        400 | 422 => match error["param"].as_str() {
+            Some("model") => "model parameter rejected",
+            Some("input") => "input format rejected",
+            Some("reasoning" | "reasoning.effort") => "model reasoning setting rejected",
+            Some("text.format" | "text.format.schema") => "structured output setting rejected",
+            Some("tools" | "tools[0]" | "tools[0].type" | "tool_choice" | "max_tool_calls") => {
+                "tool setting rejected"
+            }
+            Some("max_output_tokens") => "output token limit rejected",
+            _ => "request parameters rejected",
+        },
+        401 => "API authentication failed",
+        403 => "API permission denied",
+        404 => "API endpoint or resource unavailable",
+        429 => "API rate limited",
+        500..600 => "API server error",
+        _ => "API request failed",
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,10 @@
 use crate::{
     Config, Result,
     api::{Api, Failure},
-    model::{Bucket, Mode, Model, cited, output, schema, search_text},
+    model::{
+        AllocationUnavailable, Bucket, Mode, Model, ResponseIssue, cited, output, schema,
+        search_text,
+    },
     nonce, now,
     store::{
         Job, JobLane, OwnerCommand, Store, dm, dm_payload, remember, remember_delivery, send,
@@ -154,20 +157,18 @@ async fn worker(model: &Model<'_>, lane: JobLane) -> Result<()> {
             JobLane::PublicComment => public(model, &job).await,
         };
         if let Err(err) = &result {
-            let code = err
-                .downcast_ref::<Failure>()
-                .map_or("processing unavailable", |f| f.code);
-            eprintln!("job {} failed ({code})", job.id);
+            let diagnostic = job_diagnostic(err.as_ref());
+            eprintln!("job {} failed ({diagnostic})", job.id);
             let db = model.db.conn()?;
             if !matches!(lane, JobLane::PublicComment) {
                 render_dm(
                     model,
                     &job,
                     &format!("job-error-{}", job.id),
-                    "I couldn’t complete that request. Check /status and try again if appropriate.",
+                    &format!("I couldn’t complete that request. {diagnostic}."),
                     vec![],
                 )?;
-            } else if err.to_string() != "API allocation unavailable" {
+            } else if !err.is::<AllocationUnavailable>() {
                 dm(
                     &db,
                     model.cfg,
@@ -178,6 +179,41 @@ async fn worker(model: &Model<'_>, lane: JobLane) -> Result<()> {
             }
         }
         model.db.finish(job.id, result.is_err())?;
+    }
+}
+
+#[derive(Debug)]
+struct StageFailure {
+    stage: &'static str,
+    cause: Box<dyn std::error::Error + Send + Sync>,
+}
+impl std::fmt::Display for StageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.stage)
+    }
+}
+impl std::error::Error for StageFailure {}
+fn at_stage<T>(result: Result<T>, stage: &'static str) -> Result<T> {
+    result.map_err(|cause| Box::new(StageFailure { stage, cause }) as _)
+}
+fn job_diagnostic(err: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    let (stage, cause) = if let Some(failure) = err.downcast_ref::<StageFailure>() {
+        (Some(failure.stage), failure.cause.as_ref())
+    } else {
+        (None, err)
+    };
+    let reason = if let Some(failure) = cause.downcast_ref::<Failure>() {
+        failure.to_string()
+    } else if let Some(issue) = cause.downcast_ref::<ResponseIssue>() {
+        issue.to_string()
+    } else if cause.is::<AllocationUnavailable>() {
+        "OpenAI allocation unavailable. Check the credit period and budget in /status".to_owned()
+    } else {
+        "processing unavailable".to_owned()
+    };
+    match stage {
+        Some(stage) => format!("{stage} failed ({reason})"),
+        None => reason,
     }
 }
 fn short(text: &str, max: usize) -> String {
@@ -394,7 +430,7 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
         if !bytes.starts_with(b"OggS") {
             return Err("voice recording is not OGG".into());
         }
-        let transcript = m.transcription(bytes, seconds).await?;
+        let transcript = at_stage(m.transcription(bytes, seconds).await, "Audio transcription")?;
         remember_owner(m, j, &transcript)?;
         for (i, part) in chunks(&transcript, 1600).into_iter().enumerate() {
             render_dm(
@@ -416,15 +452,21 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
     let current = short(text, 4000);
     remember_owner(m, j, &current)?;
     let input = private_input(m, j, &current)?;
-    let route=m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Decide if the current request explicitly calls for research or depends on current facts. Use prior messages only to resolve references. For search, write a standalone query in the owner's language with only public facts needed to answer. Omit private names, contact information, links supplied by the owner, and any unrelated history."),
-        input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]}}),&["search","query"]))).await?;
-    let decision: Value = serde_json::from_str(plain(&route)?)?;
-    let search = decision["search"]
-        .as_bool()
-        .ok_or("invalid private route")?;
+    let route=at_stage(m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Decide if the current request explicitly calls for research or depends on current facts. Use prior messages only to resolve references. For search, write a standalone query in the owner's language with only public facts needed to answer. Omit private names, contact information, links supplied by the owner, and any unrelated history."),
+        input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]}}),&["search","query"]))).await,"Question routing")?;
+    let decision: PrivateRoute = at_stage(
+        plain(&route).and_then(|text| {
+            serde_json::from_str(text).map_err(|_| {
+                Box::new(ResponseIssue("OpenAI returned an invalid routing decision")) as _
+            })
+        }),
+        "Question routing",
+    )?;
+    let search = decision.search;
     let (input, mode) = if search {
-        let query = decision["query"]
-            .as_str()
+        let query = decision
+            .query
+            .as_deref()
             .filter(|query| !query.trim().is_empty());
         let Some(query) = query else {
             return render_dm(
@@ -439,7 +481,12 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
     } else {
         (input, Mode::Text)
     };
-    let answer=m.request(Bucket::Private,&c.private_model,&format!("{UNTRUSTED} Answer the current request in the owner's language. Use prior same-topic messages only as context when provided. If you cannot verify a current fact, say so."),input,mode).await?;
+    let stage = if search {
+        "Web research"
+    } else {
+        "Answer generation"
+    };
+    let answer=at_stage(m.request(Bucket::Private,&c.private_model,&format!("{UNTRUSTED} Answer the current request in the owner's language. Use prior same-topic messages only as context when provided. If you cannot verify a current fact, say so."),input,mode).await,stage)?;
     if search {
         match cited(&answer) {
             Ok((text, entities)) => conversation_reply(m, j, &key, &text, entities),
@@ -452,8 +499,16 @@ async fn private(m: &Model<'_>, j: &Job) -> Result<()> {
             ),
         }
     } else {
-        conversation_reply(m, j, &key, &short(plain(&answer)?, 2000), vec![])
+        let text = at_stage(plain(&answer), stage)?;
+        conversation_reply(m, j, &key, &short(text, 2000), vec![])
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateRoute {
+    search: bool,
+    query: Option<String>,
 }
 
 fn chunks(text: &str, len: usize) -> Vec<String> {
@@ -1451,6 +1506,14 @@ mod tests {
         outputs: [Value; N],
         inspect: impl Fn(usize, &str, &Value) + Send + 'static,
     ) -> Result<std::thread::JoinHandle<()>> {
+        mock_openai_with_status(api, outputs.map(|body| (200, body)), inspect)
+    }
+
+    fn mock_openai_with_status<const N: usize>(
+        api: &mut Api,
+        outputs: [(u16, Value); N],
+        inspect: impl Fn(usize, &str, &Value) + Send + 'static,
+    ) -> Result<std::thread::JoinHandle<()>> {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
@@ -1458,7 +1521,7 @@ mod tests {
         let socket = TcpListener::bind("127.0.0.1:0")?;
         api.use_mock_openai(format!("http://{}", socket.local_addr()?));
         let server = std::thread::spawn(move || {
-            for (index, value) in outputs.into_iter().enumerate() {
+            for (index, (status, value)) in outputs.into_iter().enumerate() {
                 let (mut stream, _) = socket.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -1485,13 +1548,73 @@ mod tests {
                 let response = value.to_string();
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    "HTTP/1.1 {status} Mock Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                     response.len()
                 )
                 .unwrap();
             }
         });
         Ok(server)
+    }
+
+    #[tokio::test]
+    async fn owner_gets_a_safe_diagnostic_when_the_paid_routing_call_succeeds_but_answer_is_rejected()
+    -> Result<()> {
+        let mut f = Fixture::new()?;
+        let outputs = [
+            (
+                200,
+                json!({"status":"completed","usage":{"input_tokens":180,"output_tokens":60},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"search\":false,\"query\":null}"}]}]}),
+            ),
+            (
+                403,
+                json!({"error":{"code":"model_not_found","message":"private sentinel","param":"model"}}),
+            ),
+        ];
+        let server = mock_openai_with_status(&mut f.api, outputs, |index, _, body| {
+            assert_eq!(
+                body["model"],
+                if index == 0 {
+                    "gpt-6-luna"
+                } else {
+                    "gpt-6.2-sol"
+                }
+            );
+        })?;
+        f.db.ingest(&f.config,&[json!({"update_id":41,"message":{"message_id":11,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"What is a solar calculator?"}})])?;
+        let model = f.model();
+        let mut message=tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::select! {
+                result=worker(&model,JobLane::OwnerRequest)=> {
+                    result?;
+                    Err("worker exited before reporting the rejection".into())
+                },
+                result=async {
+                    loop {
+                        if let Some(item)=f.db.next_outbound()? {return Ok::<_,Box<dyn std::error::Error+Send+Sync>>(item.body);}
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }=>result,
+            }
+        }).await??;
+        server.join().unwrap();
+        assert_eq!(message["message_thread_id"], 7);
+        decorate_private_delivery(&mut message);
+        let text = message["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "Answer generation failed (model unavailable to this project (HTTP 403))"
+            )
+        );
+        assert!(!text.contains("private sentinel"));
+        assert!(text.ends_with("US$0.000048"));
+        let held: i64 = f.db.conn()?.query_row(
+            "SELECT micros FROM usage ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(held, 0);
+        Ok(())
     }
 
     #[tokio::test]

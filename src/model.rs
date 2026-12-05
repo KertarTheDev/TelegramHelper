@@ -130,16 +130,23 @@ impl<'a> Model<'a> {
             incomplete: prior.incomplete || usage.incomplete,
         });
     }
-    fn note_unreported_usage(&self, err: &(dyn std::error::Error + Send + Sync + 'static)) {
-        if !err
+    fn handle_request_failure(
+        &self,
+        id: i64,
+        err: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> Result<()> {
+        if err
             .downcast_ref::<Failure>()
-            .is_some_and(|f| (400..500).contains(&f.status) && !matches!(f.status, 408 | 409))
+            .is_some_and(Failure::definitely_rejected)
         {
+            self.charge(id, 0)?;
+        } else {
             self.add_estimate(CreditEstimate {
                 incomplete: true,
                 ..CreditEstimate::default()
             });
         }
+        self.provider_error(err)
     }
     fn reserve(&self, bucket: Bucket, micros: i64) -> Result<i64> {
         let c = self.cfg;
@@ -174,7 +181,7 @@ impl<'a> Model<'a> {
                 )?;
             }
             tx.commit()?;
-            return Err("API allocation unavailable".into());
+            return Err(Box::new(AllocationUnavailable));
         }
         tx.execute(
             "INSERT INTO usage(bucket,micros,created,period_end) VALUES(?1,?2,?3,?4)",
@@ -288,24 +295,21 @@ impl<'a> Model<'a> {
                             i * pricing.ceiling_input + o * pricing.ceiling_output + tool_ceiling,
                         )?;
                     }
-                    if res["status"] != "completed" {
-                        return Err("OpenAI response incomplete".into());
-                    }
+                    check_response_status(&res)?;
                     return Ok(res);
                 }
                 Err(err) => {
-                    self.note_unreported_usage(err.as_ref());
-                    self.provider_error(err.as_ref())?;
+                    self.handle_request_failure(id, err.as_ref())?;
                     if let Some(f) = err.downcast_ref::<Failure>()
                         && f.status == 429
                         && f.code != "API credit exhausted"
+                        && !search
+                        && attempt < 3
+                        && f.delay.unwrap_or(2) <= 10
                     {
-                        self.charge(id, 0)?;
-                        if !search && attempt < 3 && f.delay.unwrap_or(2) <= 10 {
-                            tokio::time::sleep(Duration::from_secs(f.delay.unwrap_or(attempt * 2)))
-                                .await;
-                            continue;
-                        }
+                        tokio::time::sleep(Duration::from_secs(f.delay.unwrap_or(attempt * 2)))
+                            .await;
+                        continue;
                     }
                     return Err(err);
                 }
@@ -316,14 +320,13 @@ impl<'a> Model<'a> {
         if self.cfg.transcribe_model != "gpt-transcribe" {
             return Err("unsupported file transcription model".into());
         }
-        self.reserve(
+        let id = self.reserve(
             Bucket::Private,
             (duration.max(1) * 50_000).div_euclid(60) + 1000,
         )?;
         let res = self.api.transcribe(&self.cfg.transcribe_model, bytes).await;
         if let Err(err) = &res {
-            self.note_unreported_usage(err.as_ref());
-            self.provider_error(err.as_ref())?;
+            self.handle_request_failure(id, err.as_ref())?;
         }
         let value = res?;
         self.add_estimate(CreditEstimate {
@@ -349,6 +352,42 @@ impl<'a> Model<'a> {
             .ok_or_else(|| "invalid moderation result".into())
     }
 }
+
+#[derive(Debug)]
+pub struct AllocationUnavailable;
+impl std::fmt::Display for AllocationUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "OpenAI allocation unavailable. Check the credit period or the budget in /status.",
+        )
+    }
+}
+impl std::error::Error for AllocationUnavailable {}
+
+#[derive(Debug)]
+pub struct ResponseIssue(pub &'static str);
+impl std::fmt::Display for ResponseIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ResponseIssue {}
+fn check_response_status(response: &Value) -> Result<()> {
+    match response["status"].as_str() {
+        Some("completed") => Ok(()),
+        Some("incomplete") => {
+            let issue = match response["incomplete_details"]["reason"].as_str() {
+                Some("max_output_tokens") => "OpenAI reached the output token limit",
+                Some("content_filter") => "OpenAI interrupted the response with its content filter",
+                _ => "OpenAI returned an incomplete response",
+            };
+            Err(Box::new(ResponseIssue(issue)))
+        }
+        _ => Err(Box::new(ResponseIssue(
+            "OpenAI did not complete the response",
+        ))),
+    }
+}
 pub enum Mode {
     Search,
     Schema(Value),
@@ -356,15 +395,25 @@ pub enum Mode {
     Image { text_bytes: usize },
 }
 pub fn output(result: &Value) -> Result<&Value> {
-    result["output"]
+    let parts = result["output"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|item| item["type"] == "message")
         .filter_map(|o| o["content"].as_array())
-        .flatten()
-        .find(|p| p["type"] == "output_text" && p["text"].is_string())
-        .ok_or_else(|| "OpenAI returned no usable text".into())
+        .flatten();
+    let mut issue = "OpenAI returned no usable text";
+    for part in parts {
+        if part["type"] == "output_text"
+            && part["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+        {
+            return Ok(part);
+        }
+        if part["type"] == "refusal" {
+            issue = "OpenAI declined the request";
+        }
+    }
+    Err(Box::new(ResponseIssue(issue)))
 }
 pub fn schema(fields: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
