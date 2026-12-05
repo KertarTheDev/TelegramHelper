@@ -1,6 +1,6 @@
 use crate::{
     Config, Result,
-    api::{Api, Failure},
+    api::{Api, Failure, decode_image},
     now,
     store::{Store, dm},
 };
@@ -10,6 +10,27 @@ use std::{cell::Cell, time::Duration};
 
 const SEARCH_NANODOLLARS: i64 = 10_000_000;
 const TRANSCRIPTION_NANODOLLARS_PER_SECOND: i64 = 75_000;
+const IMAGE_GENERATION_RESERVE_MICRODOLLARS: i64 = 100_000;
+const IMAGE_EDIT_RESERVE_MICRODOLLARS: i64 = 250_000;
+
+pub fn supports_image_model(model: &str) -> bool {
+    matches!(model, "gpt-image-2.5-flare" | "gpt-image-2.5-sunburst")
+}
+
+fn image_nanos(usage: &Value) -> Option<i64> {
+    let details = &usage["input_tokens_details"];
+    let text = details["text_tokens"].as_i64()?;
+    let image = details["image_tokens"].as_i64()?;
+    let output = usage["output_tokens"].as_i64()?;
+    if !(0..=200_000).contains(&text)
+        || !(0..=200_000).contains(&image)
+        || !(1..=200_000).contains(&output)
+    {
+        return None;
+    }
+    // Standard uncached rates for the supported image models.
+    Some(text * 5_000 + image * 8_000 + output * 30_000)
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct CreditEstimate {
@@ -38,6 +59,30 @@ impl Bucket {
             Self::Classification => c.classification_cents,
         }
     }
+}
+
+fn remaining_budget(db: &rusqlite::Connection, c: &Config, bucket: Bucket) -> Result<i64> {
+    if !(c.period_start..c.period_end).contains(&now()) {
+        return Ok(0);
+    }
+    let blocked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notices WHERE key=?1)",
+        [format!("credit-{}", c.period_start)],
+        |r| r.get(0),
+    )?;
+    if blocked {
+        return Ok(0);
+    }
+    let used: i64 = db.query_row(
+        "SELECT coalesce(sum(micros),0) FROM usage WHERE bucket=?1 AND created>=?2 AND created<?3",
+        params![bucket.name(), c.period_start, c.period_end],
+        |r| r.get(0),
+    )?;
+    Ok((bucket.cents(c) * 10_000).saturating_sub(used).max(0))
+}
+
+pub fn private_budget_remaining(db: &Store, c: &Config) -> Result<i64> {
+    remaining_budget(&db.conn()?, c, Bucket::Private)
 }
 pub struct Model<'a> {
     pub api: &'a Api,
@@ -152,17 +197,7 @@ impl<'a> Model<'a> {
         let c = self.cfg;
         let mut db = self.db.conn()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let used:i64=tx.query_row("SELECT coalesce(sum(micros),0) FROM usage WHERE bucket=?1 AND created>=?2 AND created<?3",params![bucket.name(),c.period_start,c.period_end],|r|r.get(0))?;
-        let blocked: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM notices WHERE key=?1)",
-            [format!("credit-{}", c.period_start)],
-            |r| r.get(0),
-        )?;
-        if blocked
-            || now() < c.period_start
-            || now() >= c.period_end
-            || used.saturating_add(micros) > bucket.cents(c) * 10000
-        {
+        if remaining_budget(&tx, c, bucket)? < micros {
             let key = format!("budget-{}-{}", bucket.name(), c.period_start);
             if tx.execute(
                 "INSERT OR IGNORE INTO notices VALUES(?1,?2)",
@@ -351,6 +386,38 @@ impl<'a> Model<'a> {
             .filter(|s| !s.trim().is_empty() && s.len() <= 12_000)
             .ok_or("invalid or oversized transcript")?
             .to_owned())
+    }
+    pub async fn create_image(&self, prompt: &str, source: Option<Vec<u8>>) -> Result<String> {
+        let worst = if source.is_some() {
+            IMAGE_EDIT_RESERVE_MICRODOLLARS
+        } else {
+            IMAGE_GENERATION_RESERVE_MICRODOLLARS
+        };
+        let id = self.reserve(Bucket::Private, worst)?;
+        let result = self.api.image(&self.cfg.image_model, prompt, source).await;
+        if let Err(err) = &result {
+            self.handle_request_failure(id, err.as_ref())?;
+        }
+        let result = result?;
+        if let Some(cost) = image_nanos(&result["usage"]) {
+            self.charge(id, (cost + 999) / 1000)?;
+            self.add_estimate(CreditEstimate {
+                nanodollars: cost,
+                incomplete: false,
+            });
+        } else {
+            self.add_estimate(CreditEstimate {
+                incomplete: true,
+                ..CreditEstimate::default()
+            });
+        }
+        let images = result["data"].as_array().filter(|images| images.len() == 1);
+        let encoded = images
+            .and_then(|images| images[0]["b64_json"].as_str())
+            .ok_or(ResponseIssue("OpenAI did not return one image"))?;
+        decode_image(encoded)
+            .map_err(|_| ResponseIssue("OpenAI returned an invalid or oversized JPEG"))?;
+        Ok(encoded.to_owned())
     }
     pub async fn moderation(&self, input: &str) -> Result<bool> {
         let value = self

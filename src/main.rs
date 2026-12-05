@@ -31,6 +31,7 @@ struct Config {
     research_model: String,
     private_model: String,
     vision_model: String,
+    image_model: String,
     transcribe_model: String,
     extract_model: String,
     moderation_model: String,
@@ -55,6 +56,7 @@ impl Default for Config {
             research_model: "gpt-6.1-terra".into(),
             private_model: "gpt-6.2-sol".into(),
             vision_model: "gpt-6.1-terra".into(),
+            image_model: "gpt-image-2.5-flare".into(),
             transcribe_model: "gpt-transcribe".into(),
             extract_model: "gpt-6-luna".into(),
             moderation_model: "omni-moderation-latest".into(),
@@ -63,6 +65,9 @@ impl Default for Config {
 }
 impl Config {
     fn validate(&self) -> Result<()> {
+        if !model::supports_image_model(&self.image_model) {
+            return Err("image_model has no local pricing profile".into());
+        }
         if !(0..=30).contains(&self.private_history_messages) {
             return Err("private_history_messages must be between 0 and 30".into());
         }

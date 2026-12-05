@@ -45,13 +45,14 @@ pub struct Job {
 impl Job {
     pub fn owner_topic(&self) -> i64 {
         self.created_topic
-            .or_else(|| {
-                self.event["message"]["message_thread_id"]
-                    .as_i64()
-                    .filter(|id| *id > 1)
-            })
-            .unwrap_or(0)
+            .unwrap_or_else(|| private_topic(&self.event["message"]))
     }
+}
+pub fn private_topic(message: &Value) -> i64 {
+    message["message_thread_id"]
+        .as_i64()
+        .filter(|id| *id > 1)
+        .unwrap_or(0)
 }
 pub struct Outbound {
     pub id: i64,
@@ -83,6 +84,7 @@ impl Store {
         recovery.execute_batch(
             "UPDATE jobs SET status='failed',event='null' WHERE status='running';
              UPDATE outbound SET status='uncertain' WHERE status='sending';
+             UPDATE outbound SET body='null' WHERE method='sendPhoto' AND status NOT IN ('queued','sending');
              UPDATE reminders SET status='uncertain' WHERE status IN ('scheduled','sending')
                AND EXISTS(SELECT 1 FROM outbound WHERE key='reminder:'||reminders.token AND status='uncertain');",
         )?;
@@ -352,6 +354,8 @@ impl Store {
              DELETE FROM private_history WHERE created<unixepoch()-604800;
              UPDATE outbound SET status='cancelled' WHERE status='queued'
                  AND key IN (SELECT 'reply:'||chat||':'||message FROM drafts WHERE status='approved' AND expires<=unixepoch());
+             UPDATE outbound SET status='cancelled',body='null' WHERE method='sendPhoto'
+                 AND status='queued' AND json_extract(body,'$.expires_at')<=unixepoch();
              UPDATE drafts SET status='expired', body='' WHERE expires<=unixepoch() AND status IN ('pending','approved');
              UPDATE jobs SET status='failed',event='null' WHERE status='queued' AND created<unixepoch()-3600;
              DELETE FROM jobs WHERE created<unixepoch()-2592000;

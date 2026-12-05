@@ -28,6 +28,7 @@ The pilot uses the owner’s bot DM for private requests, answers, and reminders
 | Alert the owner privately as soon as each flagged case is detected | Confirmed |
 | Broad public topics, short answers and explanations, and Russian and English coverage | Confirmed |
 | Owner-only research, photo identification, voice transcription and notes, and confirmed reminders delivered in the bot DM | Confirmed |
+| Owner-only image generation and editing initiated with `/image` or `/edit`, with a private budget receipt | Confirmed |
 | Private requests also come through the bot DM | Confirmed |
 | Short public explanations grounded in the post or thread can skip web search | Confirmed |
 | Deployment | Docker Compose on an always-on Linux host |

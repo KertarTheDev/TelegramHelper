@@ -1,5 +1,9 @@
 use crate::{Config, Result};
-use reqwest::{Client, RequestBuilder};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::{
+    Client, RequestBuilder,
+    multipart::{Form, Part},
+};
 use serde_json::{Value, json};
 use std::{
     fmt,
@@ -22,6 +26,23 @@ pub struct Failure {
     request_id: Option<String>,
 }
 const WEB_TOOL_REJECTED: &str = "web tool definition rejected";
+const IMAGE_OUTPUT_LIMIT: usize = 3_000_000;
+pub const PHOTO_INPUT_LIMIT: usize = 5_000_000;
+
+pub fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8, 0xff])
+}
+
+pub fn decode_image(encoded: &str) -> Result<Vec<u8>> {
+    if encoded.len() > IMAGE_OUTPUT_LIMIT.div_ceil(3) * 4 {
+        return Err("generated image exceeds Telegram delivery limit".into());
+    }
+    let bytes = STANDARD.decode(encoded)?;
+    if !is_jpeg(&bytes) || bytes.len() > IMAGE_OUTPUT_LIMIT {
+        return Err("invalid generated JPEG".into());
+    }
+    Ok(bytes)
+}
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.status == 0 {
@@ -74,11 +95,78 @@ impl Api {
                 self.telegram_base, self.telegram
             ))
             .json(&payload);
-        let result = response(req).await?;
-        if result["ok"] != true {
-            return Err("invalid Telegram response".into());
+        telegram_result(response(req).await?)
+    }
+    pub async fn send_photo(&self, payload: &Value) -> Result<Value> {
+        let bytes = decode_image(payload["image"].as_str().ok_or("missing queued image")?)?;
+        let chat = payload["chat_id"]
+            .as_i64()
+            .ok_or("missing photo destination")?;
+        let caption = payload["caption"].as_str().ok_or("missing photo caption")?;
+        let mut form = Form::new()
+            .text("chat_id", chat.to_string())
+            .text("caption", caption.to_owned())
+            .part(
+                "photo",
+                Part::bytes(bytes)
+                    .file_name("helper.jpg")
+                    .mime_str("image/jpeg")?,
+            );
+        if let Some(topic) = payload["message_thread_id"].as_i64() {
+            form = form.text("message_thread_id", topic.to_string());
         }
-        Ok(result["result"].clone())
+        let req = self
+            .client
+            .post(format!(
+                "{}/bot{}/sendPhoto",
+                self.telegram_base, self.telegram
+            ))
+            .multipart(form);
+        telegram_result(response(req).await?)
+    }
+    pub async fn image(&self, model: &str, prompt: &str, source: Option<Vec<u8>>) -> Result<Value> {
+        let mut request = self
+            .client
+            .post(format!(
+                "{}/images/{}",
+                self.openai_base,
+                if source.is_some() {
+                    "edits"
+                } else {
+                    "generations"
+                }
+            ))
+            .bearer_auth(&self.openai)
+            .timeout(Duration::from_secs(150));
+        let common = [
+            ("model", model),
+            ("prompt", prompt),
+            ("size", "1024x1024"),
+            ("quality", "low"),
+            ("output_format", "jpeg"),
+        ];
+        if let Some(source) = source {
+            let mut form = Form::new()
+                .text("n", "1")
+                .text("output_compression", "80")
+                .part(
+                    "image",
+                    Part::bytes(source)
+                        .file_name("input.jpg")
+                        .mime_str("image/jpeg")?,
+                );
+            for (key, value) in common {
+                form = form.text(key, value.to_owned());
+            }
+            request = request.multipart(form);
+        } else {
+            let mut body = json!({"n":1, "output_compression":80});
+            for (key, value) in common {
+                body[key] = json!(value);
+            }
+            request = request.json(&body);
+        }
+        response(request).await
     }
     pub async fn oa(&self, endpoint: &str, payload: Value) -> Result<Value> {
         response(
@@ -122,6 +210,7 @@ impl Api {
             &c.research_model,
             &c.private_model,
             &c.vision_model,
+            &c.image_model,
             &c.transcribe_model,
             &c.extract_model,
             &c.moderation_model,
@@ -165,8 +254,8 @@ impl Api {
             })
             .ok_or("invalid Telegram file path")?;
         let req = self.client.get(format!(
-            "https://api.telegram.org/file/bot{}/{file}",
-            self.telegram
+            "{}/file/bot{}/{file}",
+            self.telegram_base, self.telegram
         ));
         let resp = transport(req).await?;
         if !resp.status().is_success() {
@@ -189,6 +278,12 @@ impl Api {
         )
         .await
     }
+}
+fn telegram_result(result: Value) -> Result<Value> {
+    if result["ok"] != true {
+        return Err("invalid Telegram response".into());
+    }
+    Ok(result["result"].clone())
 }
 async fn transport(req: RequestBuilder) -> Result<reqwest::Response> {
     req.send().await.map_err(|_| {

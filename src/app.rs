@@ -1,13 +1,13 @@
 use crate::{
     Config, Result,
-    api::{Api, Failure},
+    api::{Api, Failure, PHOTO_INPUT_LIMIT, is_jpeg},
     model::{
-        AllocationUnavailable, Bucket, Mode, Model, ResponseIssue, cited, output, schema,
-        search_text,
+        AllocationUnavailable, Bucket, Mode, Model, ResponseIssue, cited, output,
+        private_budget_remaining, schema, search_text,
     },
     nonce, now,
     store::{
-        Job, JobLane, OwnerCommand, Store, dm, dm_payload, queue_delivery, remember,
+        Job, JobLane, OwnerCommand, Store, dm, dm_payload, private_topic, queue_delivery, remember,
         remember_delivery, send, send_conversation, verified_owner_message, verified_root,
     },
 };
@@ -230,7 +230,7 @@ fn attach_credit_estimate(m: &Model<'_>, body: &mut Value) {
     body["helper_credit_estimate"] =
         json!({"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete});
 }
-fn decorate_private_delivery(body: &mut Value) {
+fn decorate_private_delivery(body: &mut Value, remaining_micros: i64) {
     let Some(payload) = body.as_object_mut() else {
         return;
     };
@@ -244,7 +244,7 @@ fn decorate_private_delivery(body: &mut Value) {
         .saturating_add(999)
         / 1000;
     let incomplete = estimate["incomplete"].as_bool().unwrap_or(false);
-    let footer = if incomplete && micros == 0 {
+    let mut footer = if incomplete && micros == 0 {
         "\n\nOpenAI credit estimate unavailable.".to_owned()
     } else {
         let dollars = micros / 1_000_000;
@@ -261,11 +261,22 @@ fn decorate_private_delivery(body: &mut Value) {
         };
         format!("\n\nEstimated OpenAI credits used: US${amount}{qualifier}")
     };
-    let Some(text) = payload.get("text").and_then(Value::as_str) else {
+    let cents = remaining_micros.max(0) / 10_000;
+    footer.push_str(&format!(
+        "\nPrivate budget remaining: US${}.{:02}",
+        cents / 100,
+        cents % 100
+    ));
+    let (field, limit) = if payload.contains_key("caption") {
+        ("caption", 1024)
+    } else {
+        ("text", 4096)
+    };
+    let Some(text) = payload.get(field).and_then(Value::as_str) else {
         return;
     };
     // Keep room for the footer without changing offsets for the original text.
-    let mut remaining = 4096 - footer.len();
+    let mut remaining = limit - footer.len();
     let trimmed: String = text
         .chars()
         .take_while(|ch| {
@@ -285,7 +296,7 @@ fn decorate_private_delivery(body: &mut Value) {
                 .is_some_and(|(offset, n)| offset.saturating_add(n) <= length)
         });
     }
-    payload.insert("text".into(), json!(trimmed + &footer));
+    payload.insert(field.into(), json!(trimmed + &footer));
 }
 fn render_dm(m: &Model<'_>, j: &Job, key: &str, text: &str, entities: Vec<Value>) -> Result<()> {
     send(
@@ -343,7 +354,7 @@ async fn owner_control(m: &Model<'_>, j: &Job) -> Result<()> {
             m,
             j,
             &key,
-            "Send me a question, photo, or voice message. When private topics are enabled, start a conversation in the main chat and follow up in its topic. Commands: /status, /review, /reminders, /pause, /resume.",
+            "Send me a question, photo, or voice message. When private topics are enabled, start a conversation in the main chat and follow up in its topic.\n\nGenerate an image with /image followed by a description. Edit a photo by replying to it with /edit followed by your changes, or use /edit in the photo caption. Each request creates one square image and uses your private budget.\n\nCommands: /status, /review, /reminders, /pause, /resume.",
             vec![],
         ),
         OwnerCommand::Status => status(m, j, &key),
@@ -402,6 +413,88 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
     Ok(())
 }
 
+fn photo_id(message: &Value) -> Option<&str> {
+    message["photo"].as_array()?.iter().rev().find_map(|photo| {
+        photo["file_size"]
+            .as_u64()
+            .is_none_or(|size| size <= PHOTO_INPUT_LIMIT as u64)
+            .then(|| photo["file_id"].as_str())
+            .flatten()
+    })
+}
+
+async fn download_photo(api: &Api, id: &str) -> Result<Vec<u8>> {
+    let bytes = api.download(id, PHOTO_INPUT_LIMIT).await?;
+    if !is_jpeg(&bytes) {
+        return Err("photo is not a supported JPEG".into());
+    }
+    Ok(bytes)
+}
+
+struct ImageRequest {
+    prompt: String,
+    source: Option<String>,
+}
+
+impl ImageRequest {
+    fn parse(message: &Value) -> Option<std::result::Result<Self, &'static str>> {
+        let text = message["text"]
+            .as_str()
+            .or_else(|| message["caption"].as_str())?;
+        let (command, prompt) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let prompt = prompt.trim();
+        let source = match command {
+            "/image" if message["text"].is_string() => None,
+            "/edit" => {
+                let reply = &message["reply_to_message"];
+                let same_topic = reply["chat"]["id"] == message["chat"]["id"]
+                    && reply["chat"]["type"] == "private"
+                    && private_topic(reply) == private_topic(message);
+                let source =
+                    photo_id(message).or_else(|| same_topic.then(|| photo_id(reply)).flatten());
+                let Some(source) = source else {
+                    return Some(Err(
+                        "Send a photo with /edit and your instructions in its caption, or reply to a photo in this topic with /edit and your instructions.",
+                    ));
+                };
+                Some(source.to_owned())
+            }
+            _ => return None,
+        };
+        if prompt.is_empty() || prompt.chars().count() > 2000 {
+            return Some(Err(
+                "Add a description after the command, up to 2,000 characters.",
+            ));
+        }
+        Some(Ok(Self {
+            prompt: prompt.to_owned(),
+            source,
+        }))
+    }
+}
+
+async fn private_image(m: &Model<'_>, j: &Job, key: &str, request: ImageRequest) -> Result<()> {
+    let (source, stage, caption) = if let Some(id) = request.source {
+        (
+            Some(at_stage(
+                download_photo(m.api, &id).await,
+                "Photo download",
+            )?),
+            "Image editing",
+            "Edited image",
+        )
+    } else {
+        (None, "Image generation", "Generated image")
+    };
+    let encoded = at_stage(m.create_image(&request.prompt, source).await, stage)?;
+    let mut body = json!({"chat_id":m.cfg.owner_chat_id,"caption":caption,"image":encoded,"expires_at":now()+3600});
+    if j.owner_topic() > 0 {
+        body["message_thread_id"] = json!(j.owner_topic());
+    }
+    attach_credit_estimate(m, &mut body);
+    queue_delivery(&m.db.conn()?, key, 2, "sendPhoto", &body)
+}
+
 async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
     let c = m.cfg;
     let msg = &j.event["message"];
@@ -417,7 +510,14 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
     if OwnerCommand::parse(text).is_some() {
         return owner_control(m, j).await;
     }
-    let label = if msg["photo"].is_array() {
+    let image = match ImageRequest::parse(msg) {
+        Some(Ok(request)) => Some(request),
+        Some(Err(help)) => return render_dm(m, j, &key, help, vec![]),
+        None => None,
+    };
+    let label = if image.is_some() {
+        "Image"
+    } else if msg["photo"].is_array() {
         "Photo"
     } else if msg["voice"].is_object() {
         "Voice note"
@@ -434,18 +534,14 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
             "Telegram topic creation",
         )?;
     }
+    if let Some(request) = image {
+        return private_image(m, j, &key, request).await;
+    }
     let msg = &j.event["message"];
     let text = msg["text"].as_str().unwrap_or("");
-    if let Some(photos) = msg["photo"].as_array() {
-        let id = photos
-            .iter()
-            .rfind(|p| p["file_size"].as_u64().is_none_or(|s| s <= 5_000_000))
-            .and_then(|p| p["file_id"].as_str())
-            .ok_or("no supported photo")?;
-        let bytes = m.api.download(id, 5_000_000).await?;
-        if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-            return Err("photo is not a supported JPEG".into());
-        }
+    if msg["photo"].is_array() {
+        let id = photo_id(msg).ok_or("no supported photo")?;
+        let bytes = download_photo(m.api, id).await?;
         let caption = short(
             msg["caption"]
                 .as_str()
@@ -1099,6 +1195,19 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
                 .query_row("SELECT key FROM outbound WHERE id=?1", [item.id], |r| {
                     r.get(0)
                 })?;
+        let photo = item.method == "sendPhoto";
+        if photo
+            && (item.body["chat_id"] != c.owner_chat_id
+                || item.body["expires_at"]
+                    .as_i64()
+                    .is_none_or(|expires| expires <= now()))
+        {
+            db.conn()?.execute(
+                "UPDATE outbound SET status='cancelled',body='null' WHERE id=?1",
+                [item.id],
+            )?;
+            continue;
+        }
         if key.starts_with("reply:") {
             let paused: bool = db.conn()?.query_row(
                 "SELECT EXISTS(SELECT 1 FROM settings WHERE key='paused' AND value=1)",
@@ -1146,9 +1255,13 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
             }
         }
         if item.body["chat_id"] == c.owner_chat_id {
-            decorate_private_delivery(&mut item.body);
+            decorate_private_delivery(&mut item.body, private_budget_remaining(db, c)?);
         }
-        let result = api.tg(&item.method, item.body).await;
+        let result = if photo {
+            api.send_photo(&item.body).await
+        } else {
+            api.tg(&item.method, item.body).await
+        };
         let (status, sent, delay) = match result {
             Ok(answer) => match answer["message_id"].as_i64() {
                 Some(n) => ("sent", Some(n), 0),
@@ -1166,7 +1279,9 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
             let mut conn = db.conn()?;
             let tx = conn.transaction()?;
             tx.execute(
-                "UPDATE outbound SET status=?2,sent_id=?3,due=?4 WHERE id=?1",
+                "UPDATE outbound SET status=?2,sent_id=?3,due=?4,
+                 body=CASE WHEN method='sendPhoto' AND ?2!='queued' THEN 'null' ELSE body END
+                 WHERE id=?1",
                 params![item.id, status, sent, now() + delay],
             )?;
             if let Some(message) = sent {
@@ -1534,10 +1649,10 @@ mod tests {
             "helper_credit_estimate":{"nanodollars": 321_500, "incomplete":false}
         });
         let entities = body["entities"].clone();
-        decorate_private_delivery(&mut body);
+        decorate_private_delivery(&mut body, 12_349_000);
         assert_eq!(
             body["text"],
-            "🙂Citation\n\nEstimated OpenAI credits used: US$0.000322"
+            "🙂Citation\n\nEstimated OpenAI credits used: US$0.000322\nPrivate budget remaining: US$12.34"
         );
         assert_eq!(body["entities"], entities);
         assert_eq!(body["message_thread_id"], 12);
@@ -1548,18 +1663,18 @@ mod tests {
                 .contains_key("helper_credit_estimate")
         );
         let mut builtin = json!({"text":"Scheduled reminder"});
-        decorate_private_delivery(&mut builtin);
-        assert!(builtin["text"].as_str().unwrap().ends_with("US$0.00"));
+        decorate_private_delivery(&mut builtin, 12_349_000);
+        assert!(builtin["text"].as_str().unwrap().contains("US$0.00"));
         let mut unknown = json!({"text":"Provider error","helper_credit_estimate":{"nanodollars":0,"incomplete":true}});
-        decorate_private_delivery(&mut unknown);
+        decorate_private_delivery(&mut unknown, 12_349_000);
         assert!(
             unknown["text"]
                 .as_str()
                 .unwrap()
-                .ends_with("OpenAI credit estimate unavailable.")
+                .contains("OpenAI credit estimate unavailable.")
         );
         let mut long = json!({"text":"🙂".repeat(2048)});
-        decorate_private_delivery(&mut long);
+        decorate_private_delivery(&mut long, 12_349_000);
         assert!(long["text"].as_str().unwrap().encode_utf16().count() <= 4096);
     }
 
@@ -1585,6 +1700,16 @@ mod tests {
         outputs: [(u16, Value); N],
         inspect: impl Fn(usize, &str, &Value) + Send + 'static,
     ) -> Result<(String, std::thread::JoinHandle<()>)> {
+        mock_http_raw(
+            outputs.map(|(status, value)| (status, value.to_string().into_bytes())),
+            move |i, request, bytes| inspect(i, request, &serde_json::from_slice(bytes).unwrap()),
+        )
+    }
+
+    fn mock_http_raw<const N: usize>(
+        outputs: [(u16, Vec<u8>); N],
+        inspect: impl Fn(usize, &str, &[u8]) + Send + 'static,
+    ) -> Result<(String, std::thread::JoinHandle<()>)> {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
@@ -1592,7 +1717,7 @@ mod tests {
         let socket = TcpListener::bind("127.0.0.1:0")?;
         let base = format!("http://{}", socket.local_addr()?);
         let server = std::thread::spawn(move || {
-            for (index, (status, value)) in outputs.into_iter().enumerate() {
+            for (index, (status, response)) in outputs.into_iter().enumerate() {
                 let (mut stream, _) = socket.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -1614,18 +1739,172 @@ mod tests {
                 }
                 let mut body = vec![0; bytes];
                 reader.read_exact(&mut body).unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
                 inspect(index, &request, &body);
-                let response = value.to_string();
                 write!(
                     stream,
-                    "HTTP/1.1 {status} Mock Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    "HTTP/1.1 {status} Mock Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     response.len()
                 )
                 .unwrap();
+                stream.write_all(&response).unwrap();
             }
         });
         Ok((base, server))
+    }
+
+    #[tokio::test]
+    async fn private_image_commands_use_the_image_endpoints_and_deliver_topic_receipts()
+    -> Result<()> {
+        let mut f = Fixture::new()?;
+        let jpeg = b"\xff\xd8\xffmock-jpeg\xff\xd9";
+        let encoded = STANDARD.encode(jpeg);
+        let output = |text, image| {
+            json!({
+            "data":[{"b64_json":encoded}],
+            "usage":{"input_tokens_details":{"text_tokens":text,"image_tokens":image},"output_tokens":196}
+        }).to_string().into_bytes()
+        };
+        let telegram = |result: Value| json!({"ok":true,"result":result}).to_string().into_bytes();
+        let replies = [
+            (200, output(17, 0)),
+            (
+                200,
+                telegram(json!({"file_size":jpeg.len(),"file_path":"photos/source.jpg"})),
+            ),
+            (200, jpeg.to_vec()),
+            (200, output(22, 1024)),
+            (200, telegram(json!({"message_id":100}))),
+            (200, telegram(json!({"message_id":101}))),
+        ];
+        let (base, server) = mock_http_raw(replies, move |i, request, bytes| {
+            let body = String::from_utf8_lossy(bytes);
+            match i {
+                0 => {
+                    assert!(request.starts_with("POST /images/generations "));
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&body).unwrap(),
+                        json!({
+                            "model":"gpt-image-2.5-flare","prompt":"Make an orange circle",
+                            "n":1,"size":"1024x1024","quality":"low","output_format":"jpeg","output_compression":80
+                        })
+                    );
+                }
+                1 => {
+                    assert!(request.starts_with("POST /botdummy/getFile "));
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&body).unwrap()["file_id"],
+                        "source"
+                    );
+                }
+                2 => assert!(request.starts_with("GET /file/botdummy/photos/source.jpg ")),
+                3 => {
+                    assert!(request.starts_with("POST /images/edits "));
+                    assert!(body.contains("name=\"image\"; filename=\"input.jpg\""));
+                    assert!(body.contains("name=\"prompt\"\r\n\r\nMake it blue"));
+                    assert!(body.contains("name=\"output_format\"\r\n\r\njpeg"));
+                    assert!(bytes.windows(jpeg.len()).any(|window| window == jpeg));
+                }
+                _ => {
+                    assert!(request.starts_with("POST /botdummy/sendPhoto "));
+                    assert!(body.contains("name=\"photo\"; filename=\"helper.jpg\""));
+                    assert!(body.contains("name=\"chat_id\"\r\n\r\n101"));
+                    assert!(body.contains("name=\"message_thread_id\"\r\n\r\n7"));
+                    assert!(body.contains("Private budget remaining: US$14.97"));
+                    let expected = if i == 4 { "US$0.005965" } else { "US$0.014182" };
+                    assert!(body.contains(expected));
+                    assert!(bytes.windows(jpeg.len()).any(|window| window == jpeg));
+                }
+            }
+        })?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        let edit = json!({"update_id":22,"message":{"message_id":13,"message_thread_id":7,
+            "chat":{"type":"private","id":101},"from":{"id":101},"text":"/edit Make it blue",
+            "reply_to_message":{"message_id":12,"message_thread_id":7,"chat":{"type":"private","id":101},
+                "from":{"is_bot":true},"photo":[{"file_id":"source","file_size":30}]}}});
+        f.db.ingest(&f.config, &[
+            json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,
+                "chat":{"type":"private","id":101},"from":{"id":101},"text":"/image Make an orange circle"}}),
+            json!({"update_id":21,"message":{"message_id":11,"message_thread_id":7,
+                "chat":{"type":"private","id":101},"from":{"id":999},"text":"/image unauthorized"}}),
+            edit.clone(), edit,
+        ])?;
+        for _ in 0..2 {
+            let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+            private(&f.model(), &mut job).await?;
+            f.db.finish(job.id, false)?;
+        }
+        assert!(f.db.job(JobLane::OwnerRequest)?.is_none());
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::select! {
+                result = dispatch(&f.api, &f.config, &f.db) => result,
+                result = async {
+                    loop {
+                        let delivered: i64 = f.db.conn()?.query_row(
+                            "SELECT count(*) FROM outbound WHERE method='sendPhoto' AND status='sent' AND body='null'",
+                            [], |r| r.get(0),
+                        )?;
+                        if delivered == 2 { return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()); }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => result,
+            }
+        }).await??;
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_image_requires_an_authorized_photo_and_active_budget() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.api.use_mock_openai("http://127.0.0.1:1".into());
+        f.config.private_cents = 0;
+        f.db.ingest(&f.config, &[
+            json!({"update_id":1,"message":{"message_id":10,"message_thread_id":7,
+                "chat":{"type":"private","id":101},"from":{"id":101},"text":"/edit Make it blue",
+                "reply_to_message":{"message_thread_id":9,"chat":{"type":"private","id":101},
+                    "photo":[{"file_id":"other-topic"}]}}}),
+            json!({"update_id":2,"message":{"message_id":11,"message_thread_id":7,
+                "chat":{"type":"private","id":101},"from":{"id":101},"text":"/image Orange circle"}}),
+        ])?;
+        let mut rejected = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model(), &mut rejected).await?;
+        let response = f.db.next_outbound()?.unwrap();
+        assert!(
+            response.body["text"]
+                .as_str()
+                .unwrap()
+                .contains("reply to a photo in this topic")
+        );
+        let mut image = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        let err = private(&f.model(), &mut image).await.unwrap_err();
+        assert!(job_diagnostic(err.as_ref()).contains("OpenAI allocation unavailable"));
+        assert_eq!(private_budget_remaining(&f.db, &f.config)?, 0);
+        f.config.private_cents = 1500;
+        f.config.period_end = now() - 1;
+        assert_eq!(private_budget_remaining(&f.db, &f.config)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_image_survives_restart_and_bytes_are_scrubbed_when_delivery_is_uncertain()
+    -> Result<()> {
+        let f = Fixture::new()?;
+        let db = f.db.conn()?;
+        let body = json!({"chat_id":101,"image":"mock-jpeg","expires_at":now()+3600});
+        queue_delivery(&db, "test-image", 2, "sendPhoto", &body)?;
+        let path = f.dir.join("test.sqlite");
+        let store = Store::new(path.clone())?;
+        assert_eq!(store.next_outbound()?.unwrap().body, body);
+        let recovered = Store::new(path)?;
+        assert!(recovered.next_outbound()?.is_none());
+        let result = db.query_row(
+            "SELECT status,body FROM outbound WHERE key='test-image'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        assert_eq!(result, ("uncertain".into(), "null".into()));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1670,7 +1949,7 @@ mod tests {
         }).await??;
         server.join().unwrap();
         assert_eq!(message["message_thread_id"], 7);
-        decorate_private_delivery(&mut message);
+        decorate_private_delivery(&mut message, 12_349_000);
         let text = message["text"].as_str().unwrap();
         assert!(
             text.contains(
@@ -1678,7 +1957,7 @@ mod tests {
             )
         );
         assert!(!text.contains("private sentinel"));
-        assert!(text.ends_with("US$0.000048"));
+        assert!(text.contains("US$0.000048"));
         let held: i64 = f.db.conn()?.query_row(
             "SELECT micros FROM usage ORDER BY id DESC LIMIT 1",
             [],
@@ -1846,12 +2125,12 @@ mod tests {
         assert_eq!(response.body["chat_id"], 101);
         assert_eq!(response.body["message_thread_id"], 7);
         assert_eq!(response.body["text"], "Use the second mode.");
-        decorate_private_delivery(&mut response.body);
+        decorate_private_delivery(&mut response.body, 12_349_000);
         assert!(
             response.body["text"]
                 .as_str()
                 .unwrap()
-                .ends_with("US$0.000320")
+                .contains("US$0.000320")
         );
         assert_eq!(model.take_estimate().nanodollars, 0);
         f.config.private_history_messages = 0;
