@@ -69,13 +69,13 @@ impl Store {
         let this = Self(path);
         let mut db = this.conn()?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-        if version > 3 {
+        if version > 4 {
             return Err("database schema is newer than this Helper build".into());
         }
         if version == 0 {
             db.execute_batch("PRAGMA journal_mode=WAL;")?;
         }
-        if version < 3 {
+        if version < 4 {
             let migration = db.transaction()?;
             if version == 0 {
                 migration.execute_batch(include_str!("schema.sql"))?;
@@ -83,7 +83,10 @@ impl Store {
             if version < 2 {
                 migration.execute_batch(include_str!("private_topics.sql"))?;
             }
-            migration.execute_batch(include_str!("assistant.sql"))?;
+            if version < 3 {
+                migration.execute_batch(include_str!("assistant.sql"))?;
+            }
+            migration.execute_batch(include_str!("forwarded_refs.sql"))?;
             migration.commit()?;
         }
         let recovery = db.transaction()?;
@@ -146,7 +149,9 @@ impl Store {
             tx.execute("DELETE FROM updates WHERE seen<?1", [now() - 6 * 86400])?;
         }
         let mut max_id = None;
-        for event in updates {
+        let mut ordered: Vec<_> = updates.iter().collect();
+        ordered.sort_by_key(|event| event["update_id"].as_i64());
+        for event in ordered {
             let Some(id) = event["update_id"].as_i64() else {
                 continue;
             };
@@ -198,7 +203,9 @@ impl Store {
                 continue;
             }
             if !edited && verified_owner_message(msg, cfg) {
-                let lane = if msg["text"].as_str().and_then(OwnerCommand::parse).is_some() {
+                let lane = if !msg["forward_origin"].is_object()
+                    && msg["text"].as_str().and_then(OwnerCommand::parse).is_some()
+                {
                     JobLane::OwnerControl
                 } else {
                     JobLane::OwnerRequest
@@ -314,6 +321,56 @@ impl Store {
                 Ok(Job{id:r.get(0)?,event:serde_json::from_str(&value).unwrap_or(Value::Null),chat:r.get(2)?,message:r.get(3)?,root:r.get(4)?,created_topic:None})
             }).optional()?)
     }
+    pub fn claim_following_forward(&self, job: &Job, cfg: &Config) -> Result<Option<Job>> {
+        let mut db = self.conn()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let next = tx
+            .query_row(
+                "SELECT id,event,message,created FROM jobs
+            WHERE lane=?1 AND chat=?2 AND id>?3 AND status='queued' ORDER BY id LIMIT 1",
+                params![JobLane::OwnerRequest as i64, job.chat, job.id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, event, message, created)) = next else {
+            return Ok(None);
+        };
+        let first_created: i64 =
+            tx.query_row("SELECT created FROM jobs WHERE id=?1", [job.id], |r| {
+                r.get(0)
+            })?;
+        if message != job.message.saturating_add(1)
+            || !(first_created..=first_created + 10).contains(&created)
+        {
+            return Ok(None);
+        }
+        let event: Value = serde_json::from_str(&event)?;
+        let forward = &event["message"];
+        if !verified_owner_message(forward, cfg)
+            || !forward["forward_origin"].is_object()
+            || !forward["photo"].is_array()
+            || private_topic(forward) != private_topic(&job.event["message"])
+        {
+            return Ok(None);
+        }
+        tx.execute("UPDATE jobs SET status='running' WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(Some(Job {
+            id,
+            event,
+            chat: job.chat,
+            message,
+            root: 0,
+            created_topic: None,
+        }))
+    }
     pub fn finish(&self, id: i64, failed: bool) -> Result<()> {
         self.conn()?.execute(
             "UPDATE jobs SET status=?2,event='null' WHERE id=?1",
@@ -357,6 +414,7 @@ impl Store {
     pub fn purge(&self) -> Result<()> {
         self.conn()?.execute_batch(
             "DELETE FROM updates WHERE seen<unixepoch()-518400;
+             DELETE FROM forwarded_refs WHERE created<unixepoch()-604800;
              DELETE FROM research_events WHERE created<unixepoch()-86400;
              DELETE FROM private_photos WHERE created<unixepoch()-604800;
              DELETE FROM private_history WHERE created<unixepoch()-604800;
