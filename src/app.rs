@@ -111,6 +111,7 @@ pub async fn run(api: Api, cfg: Config, db: Store) -> Result<()> {
         result=worker(&model,JobLane::PublicComment)=>result,
         result=worker(&model,JobLane::OwnerControl)=>result,
         result=dispatch(&api,&cfg,&db)=>result,
+        _=refresh_budget_periodically(&api,&cfg,&db)=>Ok(()),
         _=tokio::signal::ctrl_c()=>Ok(()),
         _=term.recv()=>Ok(()),
     }
@@ -242,7 +243,7 @@ fn attach_credit_estimate(m: &Model<'_>, body: &mut Value) {
     body["helper_credit_estimate"] =
         json!({"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete});
 }
-fn decorate_private_delivery(body: &mut Value, remaining_micros: i64) {
+fn decorate_private_delivery(body: &mut Value) {
     let Some(payload) = body.as_object_mut() else {
         return;
     };
@@ -256,7 +257,7 @@ fn decorate_private_delivery(body: &mut Value, remaining_micros: i64) {
         .saturating_add(999)
         / 1000;
     let incomplete = estimate["incomplete"].as_bool().unwrap_or(false);
-    let mut footer = if incomplete && micros == 0 {
+    let footer = if incomplete && micros == 0 {
         "\n\nOpenAI credit estimate unavailable.".to_owned()
     } else {
         let dollars = micros / 1_000_000;
@@ -273,12 +274,6 @@ fn decorate_private_delivery(body: &mut Value, remaining_micros: i64) {
         };
         format!("\n\nEstimated OpenAI credits used: US${amount}{qualifier}")
     };
-    let cents = remaining_micros.max(0) / 10_000;
-    footer.push_str(&format!(
-        "\nPrivate budget remaining: US${}.{:02}",
-        cents / 100,
-        cents % 100
-    ));
     let (field, limit) = if payload.contains_key("caption") {
         ("caption", 1024)
     } else {
@@ -847,7 +842,7 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
     let input = private_input(m, j, &current)?;
     let intent = m.intent(&input).await?;
     if intent.as_deref() == Some("draw") {
-        private_image(
+        return private_image(
             m,
             j,
             key,
@@ -856,15 +851,11 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
                 source: None,
             },
         )
-        .await?;
-        if speak {
-            speak_reply(m, j, key, "I generated the requested image.").await?;
-        }
-        return Ok(());
+        .await;
     }
     if intent.as_deref() == Some("edit") {
         if let Some(source) = contextual_photo(m, j)? {
-            private_image(
+            return private_image(
                 m,
                 j,
                 key,
@@ -873,11 +864,7 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
                     source: Some(source),
                 },
             )
-            .await?;
-            if speak {
-                speak_reply(m, j, key, "I edited the requested image.").await?;
-            }
-            return Ok(());
+            .await;
         }
         return render_dm(
             m,
@@ -1272,6 +1259,10 @@ fn status(m: &Model<'_>, j: &Job, key: &str) -> Result<()> {
         "Public processing: {}\nPublishing paused: {paused}\nPending drafts: {pending}\nOpen flags: {flags}\nFailed jobs: {failed}\nUncertain deliveries: {uncertain}",
         m.cfg.public_enabled
     );
+    text.push('\n');
+    text.push_str(&budget_label(
+        private_budget_remaining(m.db, m.cfg)? / 10_000,
+    ));
     let mut usage = db.prepare(
         "SELECT bucket,sum(micros) FROM usage WHERE created>=?1 AND created<?2 GROUP BY bucket",
     )?;
@@ -1590,6 +1581,104 @@ fn queue_reminders(db: &Store, c: &Config) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+fn budget_label(cents: i64) -> String {
+    format!(
+        "Private budget remaining: US${}.{:02}",
+        cents / 100,
+        cents % 100
+    )
+}
+
+async fn refresh_budget_periodically(api: &Api, c: &Config, db: &Store) {
+    loop {
+        if let Err(error) = refresh_budget(api, c, db).await {
+            eprintln!(
+                "private budget refresh unavailable ({})",
+                job_diagnostic(error.as_ref())
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+async fn refresh_budget(api: &Api, c: &Config, db: &Store) -> Result<()> {
+    let key = format!("private-budget:{}", c.owner_chat_id);
+    let pinned = format!("{key}:pinned");
+    let last = format!("{key}:cents");
+    let conn = db.conn()?;
+    let row = conn
+        .query_row(
+            "SELECT status,sent_id FROM outbound WHERE key=?1",
+            [&key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?;
+    let cents = private_budget_remaining(db, c)? / 10_000;
+    let Some((status, message)) = row else {
+        let active: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE chat=?1 AND lane IN (0,2))",
+            [c.owner_chat_id],
+            |r| r.get(0),
+        )?;
+        if active {
+            let mut conn = conn;
+            let tx = conn.transaction()?;
+            send(&tx, &key, 3, &dm_payload(c, 0, &budget_label(cents)))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO settings VALUES (?1,?2)",
+                params![last, cents],
+            )?;
+            tx.commit()?;
+        }
+        return Ok(());
+    };
+    let Some(message) = message.filter(|_| status == "sent") else {
+        return Ok(());
+    };
+    let remembered = |name: &str| -> Result<Option<i64>> {
+        Ok(conn
+            .query_row("SELECT value FROM settings WHERE key=?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    };
+    if remembered(&pinned)? != Some(message) {
+        let result = api
+            .tg(
+                "pinChatMessage",
+                json!({"chat_id":c.owner_chat_id,"message_id":message,"disable_notification":true}),
+            )
+            .await?;
+        if result != true {
+            return Err("Telegram did not confirm the budget pin".into());
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO settings VALUES (?1,?2)",
+            params![pinned, message],
+        )?;
+    }
+    if remembered(&last)? != Some(cents) {
+        let result = api
+            .tg(
+                "editMessageText",
+                json!({"chat_id":c.owner_chat_id,"message_id":message,"text":budget_label(cents)}),
+            )
+            .await;
+        match result {
+            Ok(_) => {}
+            Err(e)
+                if e.downcast_ref::<Failure>()
+                    .is_some_and(|f| f.code == "Telegram message is not modified") => {}
+            Err(e) => return Err(e),
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO settings VALUES (?1,?2)",
+            params![last, cents],
+        )?;
+    }
+    Ok(())
+}
+
 async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
     let mut last_purge = now();
     loop {
@@ -1669,8 +1758,8 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
                 continue;
             }
         }
-        if item.body["chat_id"] == c.owner_chat_id {
-            decorate_private_delivery(&mut item.body, private_budget_remaining(db, c)?);
+        if item.body["chat_id"] == c.owner_chat_id && !key.starts_with("private-budget:") {
+            decorate_private_delivery(&mut item.body);
         }
         let delete_target = item
             .body
@@ -2112,10 +2201,10 @@ mod tests {
             "helper_credit_estimate":{"nanodollars": 321_500, "incomplete":false}
         });
         let entities = body["entities"].clone();
-        decorate_private_delivery(&mut body, 12_349_000);
+        decorate_private_delivery(&mut body);
         assert_eq!(
             body["text"],
-            "🙂Citation\n\nEstimated OpenAI credits used: US$0.000322\nPrivate budget remaining: US$12.34"
+            "🙂Citation\n\nEstimated OpenAI credits used: US$0.000322"
         );
         assert_eq!(body["entities"], entities);
         assert_eq!(body["message_thread_id"], 12);
@@ -2126,10 +2215,10 @@ mod tests {
                 .contains_key("helper_credit_estimate")
         );
         let mut builtin = json!({"text":"Scheduled reminder"});
-        decorate_private_delivery(&mut builtin, 12_349_000);
+        decorate_private_delivery(&mut builtin);
         assert!(builtin["text"].as_str().unwrap().contains("US$0.00"));
         let mut unknown = json!({"text":"Provider error","helper_credit_estimate":{"nanodollars":0,"incomplete":true}});
-        decorate_private_delivery(&mut unknown, 12_349_000);
+        decorate_private_delivery(&mut unknown);
         assert!(
             unknown["text"]
                 .as_str()
@@ -2137,7 +2226,7 @@ mod tests {
                 .contains("OpenAI credit estimate unavailable.")
         );
         let mut long = json!({"text":"🙂".repeat(2048)});
-        decorate_private_delivery(&mut long, 12_349_000);
+        decorate_private_delivery(&mut long);
         assert!(long["text"].as_str().unwrap().encode_utf16().count() <= 4096);
     }
 
@@ -2275,7 +2364,7 @@ mod tests {
                     assert!(body.contains("name=\"photo\"; filename=\"helper.jpg\""));
                     assert!(body.contains("name=\"chat_id\"\r\n\r\n101"));
                     assert!(body.contains("name=\"message_thread_id\"\r\n\r\n7"));
-                    assert!(body.contains("Private budget remaining: US$14.97"));
+                    assert!(!body.contains("Private budget remaining"));
                     let expected = if i == 4 { "US$0.005965" } else { "US$0.014182" };
                     assert!(body.contains(expected));
                     assert!(bytes.windows(jpeg.len()).any(|window| window == jpeg));
@@ -2421,7 +2510,7 @@ mod tests {
         }).await??;
         server.join().unwrap();
         assert_eq!(message["message_thread_id"], 7);
-        decorate_private_delivery(&mut message, 12_349_000);
+        decorate_private_delivery(&mut message);
         let text = message["text"].as_str().unwrap();
         assert!(
             text.contains(
@@ -2603,7 +2692,7 @@ mod tests {
         assert_eq!(response.body["chat_id"], 101);
         assert_eq!(response.body["message_thread_id"], 7);
         assert_eq!(response.body["text"], "Use the second mode.");
-        decorate_private_delivery(&mut response.body, 12_349_000);
+        decorate_private_delivery(&mut response.body);
         assert!(
             response.body["text"]
                 .as_str()
@@ -2779,6 +2868,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spoken_image_request_produces_only_the_image() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.decisions_enabled = true;
+        let raw = |value: Value| value.to_string().into_bytes();
+        let responses = [
+            (
+                200,
+                raw(json!({"ok":true,"result":{"file_path":"voice/draw.ogg"}})),
+            ),
+            (200, b"OggSfake".to_vec()),
+            (200, raw(json!({"text":"Draw a blue circle."}))),
+            (
+                200,
+                raw(
+                    json!({"answers":[{"choice":"draw","confidence":0.98}],"usage":{"input_tokens":75}}),
+                ),
+            ),
+            (
+                200,
+                raw(
+                    json!({"data":[{"b64_json":STANDARD.encode(b"\xff\xd8\xffmock-jpeg")}],
+                "usage":{"input_tokens_details":{"text_tokens":20,"image_tokens":0},"output_tokens":196}}),
+                ),
+            ),
+        ];
+        let (base, server) = mock_http_raw(responses, |index, request, _| {
+            let path = match index {
+                0 => "/botdummy/getFile",
+                1 => "/file/botdummy/voice/draw.ogg",
+                2 => "/audio/transcriptions",
+                3 => "/decisions",
+                _ => "/images/generations",
+            };
+            assert_eq!(request.split_whitespace().nth(1), Some(path));
+        })?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        let request = json!({"update_id":8,"message":{"message_id":16,"message_thread_id":7,"chat":{"type":"private","id":101},
+            "from":{"id":101},"voice":{"file_id":"voice","duration":4}}});
+        let bot_echo = json!({"update_id":9,"message":{"message_id":17,"message_thread_id":7,"chat":{"type":"private","id":101},
+            "from":{"id":101,"is_bot":true},"photo":[{"file_id":"bot-output"}]}});
+        f.db.ingest(&f.config, &[request, bot_echo])?;
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model().for_job(job.id, false), &mut job).await?;
+        server.join().unwrap();
+        assert!(f.db.job(JobLane::OwnerRequest)?.is_none());
+        let image = f.db.next_outbound()?.unwrap();
+        assert_eq!(image.method, "sendPhoto");
+        assert_eq!(image.body["message_thread_id"], 7);
+        assert!(
+            image.body["helper_credit_estimate"]["nanodollars"]
+                .as_i64()
+                .is_some_and(|n| n > 0)
+        );
+        assert!(f.db.next_outbound()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn budget_pin_is_created_once_and_edits_the_same_main_chat_message() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let replies = [
+            (200, json!({"ok":true,"result":true})),
+            (200, json!({"ok":true,"result":{"message_id":88}})),
+        ];
+        let (base, server) = mock_http(replies, |i, request, body| {
+            assert_eq!(body["chat_id"], 101);
+            assert_eq!(body["message_id"], 88);
+            if i == 0 {
+                assert!(request.starts_with("POST /botdummy/pinChatMessage "));
+                assert_eq!(body["disable_notification"], true);
+            } else {
+                assert!(request.starts_with("POST /botdummy/editMessageText "));
+                assert_eq!(body["text"], "Private budget remaining: US$14.99");
+            }
+        })?;
+        f.api.use_mock_telegram(base);
+        refresh_budget(&f.api, &f.config, &f.db).await?;
+        assert!(f.db.next_outbound()?.is_none());
+        f.db.ingest(
+            &f.config,
+            &[
+                json!({"update_id":1,"message":{"message_id":1,"text":"/status",
+            "chat":{"id":101,"type":"private"},"from":{"id":101}}}),
+            ],
+        )?;
+        refresh_budget(&f.api, &f.config, &f.db).await?;
+        let panel = f.db.next_outbound()?.unwrap();
+        assert!(panel.body["message_thread_id"].is_null());
+        assert_eq!(panel.body["text"], "Private budget remaining: US$15.00");
+        let db = f.db.conn()?;
+        db.execute(
+            "UPDATE outbound SET status='sent',sent_id=88 WHERE id=?1",
+            [panel.id],
+        )?;
+        refresh_budget(&f.api, &f.config, &f.db).await?;
+        db.execute(
+            "INSERT INTO usage(bucket,micros,created,period_end) VALUES('private',1000,?1,?2)",
+            params![now(), f.config.period_end],
+        )?;
+        refresh_budget(&f.api, &f.config, &f.db).await?;
+        server.join().unwrap();
+        let restarted = Store::new(f.dir.join("test.sqlite"))?;
+        refresh_budget(&f.api, &f.config, &restarted).await?;
+        assert!(restarted.next_outbound()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn direct_voice_uses_intent_route_and_queues_spoken_answer_in_same_topic() -> Result<()> {
         let mut f = Fixture::new()?;
         f.config.decisions_enabled = true;
@@ -2857,7 +3055,7 @@ mod tests {
                 assert!(request.starts_with("POST /botdummy/sendDocument "));
                 let body = String::from_utf8_lossy(body);
                 assert!(body.contains("filename=\"transcript.txt\""));
-                assert!(body.contains("Private budget remaining"));
+                assert!(!body.contains("Private budget remaining"));
             }
             _ => {
                 assert!(request.starts_with("POST /botdummy/deleteMessage "));

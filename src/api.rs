@@ -346,7 +346,15 @@ async fn response(req: RequestBuilder) -> Result<Value> {
     let data = bounded(resp, 4 * 1024 * 1024).await?;
     let value: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
-        let code = safe_rejection(status, &value["error"]);
+        let code = if status == 400
+            && value["description"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("Bad Request: message is not modified"))
+        {
+            "Telegram message is not modified"
+        } else {
+            safe_rejection(status, &value["error"])
+        };
         return Err(Box::new(Failure {
             status,
             delay: value["parameters"]["retry_after"].as_u64().or(delay),

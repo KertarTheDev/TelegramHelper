@@ -369,14 +369,14 @@ impl Store {
              DELETE FROM jobs WHERE created<unixepoch()-2592000;
              UPDATE drafts SET body='' WHERE created<unixepoch()-604800;
              UPDATE cases SET excerpt='' WHERE created<unixepoch()-604800;
-             UPDATE outbound SET body='null' WHERE due<unixepoch()-604800 AND status NOT IN ('sending','queued');
+             UPDATE outbound SET body='null' WHERE due<unixepoch()-604800 AND status NOT IN ('sending','queued') AND key NOT LIKE 'private-budget:%';
              UPDATE threads SET text='' WHERE seen<unixepoch()-604800 AND text!='';
              UPDATE comments SET text='' WHERE seen<unixepoch()-604800 AND text!='';
              DELETE FROM threads WHERE seen<unixepoch()-2592000;
              DELETE FROM comments WHERE seen<unixepoch()-2592000;
              DELETE FROM cases WHERE created<unixepoch()-2592000;
              DELETE FROM drafts WHERE created<unixepoch()-2592000;
-             DELETE FROM outbound WHERE due<unixepoch()-2592000 AND status NOT IN ('sending','queued');
+             DELETE FROM outbound WHERE due<unixepoch()-2592000 AND status NOT IN ('sending','queued') AND key NOT LIKE 'private-budget:%';
              DELETE FROM reminders WHERE due<unixepoch()-2592000 AND status NOT IN ('scheduled','sending');
              DELETE FROM usage WHERE created<unixepoch()-2592000 AND period_end<=unixepoch();
              DELETE FROM notices WHERE created<unixepoch()-2592000;"
@@ -397,6 +397,7 @@ pub fn verified_owner_message(msg: &Value, c: &Config) -> bool {
     msg["chat"]["type"] == "private"
         && msg["chat"]["id"] == c.owner_chat_id
         && msg["from"]["id"] == c.owner_user_id
+        && msg["from"]["is_bot"] != true
 }
 
 pub fn verified_root(value: &Value, channel: i64) -> bool {
