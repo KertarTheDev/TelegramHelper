@@ -458,66 +458,88 @@ async fn download_photo(api: &Api, id: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct ImageRequest {
-    prompt: String,
-    source: Option<String>,
+#[derive(Clone, Copy)]
+enum ImageAction {
+    Draw,
+    DrawWithContext,
+    Reference,
+    Edit,
 }
-
-impl ImageRequest {
-    fn parse(message: &Value) -> Option<std::result::Result<Self, &'static str>> {
-        let text = message["text"]
-            .as_str()
-            .or_else(|| message["caption"].as_str())?;
+impl ImageAction {
+    fn command(text: &str) -> Option<(Self, &str)> {
         let (command, prompt) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        let prompt = prompt.trim();
-        let source = match command {
-            "/image" if message["text"].is_string() => None,
-            "/edit" => {
-                let reply = &message["reply_to_message"];
-                let same_topic = reply["chat"]["id"] == message["chat"]["id"]
-                    && reply["chat"]["type"] == "private"
-                    && private_topic(reply) == private_topic(message);
-                let source =
-                    photo_id(message).or_else(|| same_topic.then(|| photo_id(reply)).flatten());
-                let Some(source) = source else {
-                    return Some(Err(
-                        "Send a photo with /edit and your instructions in its caption, or reply to a photo in this topic with /edit and your instructions.",
-                    ));
-                };
-                Some(source.to_owned())
-            }
+        let action = match command {
+            "/image" => Self::DrawWithContext,
+            "/edit" => Self::Edit,
             _ => return None,
         };
-        if prompt.is_empty() || prompt.chars().count() > 2000 {
-            return Some(Err(
-                "Add a description after the command, up to 2,000 characters.",
-            ));
+        Some((action, prompt.trim()))
+    }
+
+    fn from_intent(intent: &str) -> Option<Self> {
+        match intent {
+            "draw" => Some(Self::Draw),
+            "draw_reference" => Some(Self::Reference),
+            "edit" => Some(Self::Edit),
+            _ => None,
         }
-        Some(Ok(Self {
-            prompt: prompt.to_owned(),
-            source,
-        }))
     }
 }
 
-async fn private_image(m: &Model<'_>, j: &Job, key: &str, request: ImageRequest) -> Result<()> {
-    let (source, stage, caption) = if let Some(id) = request.source {
-        (
-            Some(at_stage(
-                download_photo(m.api, &id).await,
-                "Photo download",
-            )?),
-            "Image editing",
-            "Edited image",
-        )
-    } else {
-        (None, "Image generation", "Generated image")
-    };
-    let encoded = at_stage(m.create_image(&request.prompt, source).await, stage)?;
-    let mut body = json!({"chat_id":m.cfg.owner_chat_id,"caption":caption,"image":encoded,"expires_at":now()+3600});
-    if j.owner_topic() > 0 {
-        body["message_thread_id"] = json!(j.owner_topic());
+async fn private_image(
+    m: &Model<'_>,
+    j: &Job,
+    key: &str,
+    action: ImageAction,
+    prompt: &str,
+) -> Result<()> {
+    if prompt.trim().is_empty() || prompt.chars().count() > 2000 {
+        return render_dm(
+            m,
+            j,
+            key,
+            "Add a description after the command, up to 2,000 characters.",
+            vec![],
+        );
     }
+    let message = &j.event["message"];
+    let reply = &message["reply_to_message"];
+    let explicit_photo = message["photo"].is_array() || reply["photo"].is_array();
+    let source = if explicit_photo || !matches!(action, ImageAction::Draw) {
+        contextual_photo(m, j)?
+    } else {
+        None
+    };
+    if source.is_none()
+        && (explicit_photo || matches!(action, ImageAction::Reference | ImageAction::Edit))
+    {
+        return render_dm(
+            m,
+            j,
+            key,
+            "Send a photo with your instructions in its caption, or reply to a photo in this topic. If the photo is already in this topic, you can also send /image or /edit followed by your instructions.",
+            vec![],
+        );
+    }
+    let (prompt, bytes, label) = match source {
+        Some(id) => {
+            let bytes = at_stage(download_photo(m.api, &id).await, "Photo download")?;
+            if matches!(action, ImageAction::Edit) {
+                (prompt.to_owned(), Some(bytes), "Edited image")
+            } else {
+                (
+                    format!(
+                        "Use the supplied image as a visual reference for a new image. Follow this description: {prompt}"
+                    ),
+                    Some(bytes),
+                    "Generated image from reference",
+                )
+            }
+        }
+        None => (prompt.to_owned(), None, "Generated image"),
+    };
+    let encoded = at_stage(m.create_image(&prompt, bytes).await, label)?;
+    let mut body = media_body(m, j, label, encoded);
     attach_credit_estimate(m, &mut body);
     queue_delivery(&m.db.conn()?, key, 2, "sendPhoto", &body)
 }
@@ -537,26 +559,9 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
     if OwnerCommand::parse(text).is_some() {
         return owner_control(m, j).await;
     }
-    let image = match ImageRequest::parse(msg) {
-        Some(Ok(request)) => Some(request),
-        Some(Err(help)) => {
-            if let Some(prompt) = text
-                .strip_prefix("/edit ")
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && p.chars().count() <= 2000)
-                && let Some(file) = contextual_photo(m, j)?
-            {
-                Some(ImageRequest {
-                    prompt: prompt.to_owned(),
-                    source: Some(file),
-                })
-            } else {
-                return render_dm(m, j, &key, help, vec![]);
-            }
-        }
-        None => None,
-    };
-    let label = if image.is_some() {
+    let instruction = msg["caption"].as_str().unwrap_or(text);
+    let image = ImageAction::command(instruction).is_some();
+    let label = if image {
         "Image"
     } else if msg["photo"].is_array() {
         "Photo"
@@ -574,9 +579,6 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
             open_private_topic(m, j, &key, label).await,
             "Telegram topic creation",
         )?;
-    }
-    if let Some(request) = image {
-        return private_image(m, j, &key, request).await;
     }
     let msg = &j.event["message"];
     let text = msg["text"].as_str().unwrap_or("");
@@ -599,7 +601,7 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
                 vec![],
             );
         }
-        return answer_photo(m, j, &key, id, caption, false).await;
+        return owner_content(m, j, &key, caption, false).await;
     }
     if msg["voice"].is_object() || msg["audio"].is_object() {
         return process_recording(m, j, &key, msg).await;
@@ -724,12 +726,20 @@ async fn speak_reply(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<()
 }
 
 fn contextual_photo(m: &Model<'_>, j: &Job) -> Result<Option<String>> {
-    let reply = &j.event["message"]["reply_to_message"];
-    if reply["chat"]["id"] == m.cfg.owner_chat_id
-        && private_topic(reply) == private_topic(&j.event["message"])
-        && let Some(id) = photo_id(reply)
-    {
-        return Ok(Some(id.to_owned()));
+    let message = &j.event["message"];
+    if message["photo"].is_array() {
+        return Ok(photo_id(message).map(str::to_owned));
+    }
+    let reply = &message["reply_to_message"];
+    if reply["photo"].is_array() {
+        let same_topic = reply["chat"]["id"] == m.cfg.owner_chat_id
+            && reply["chat"]["type"] == "private"
+            && private_topic(reply) == private_topic(message);
+        return Ok(if same_topic {
+            photo_id(reply).map(str::to_owned)
+        } else {
+            None
+        });
     }
     Ok(m.db.conn()?.query_row("SELECT p.file FROM private_photos p WHERE p.chat=?1 AND p.topic=?2 AND p.message<?3 AND p.created>=?4
         AND (SELECT count(*) FROM private_history h WHERE h.chat=p.chat AND h.topic=p.topic AND h.message>p.message AND h.message<?3)<?5
@@ -779,39 +789,10 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
     match menu_action.as_deref().and_then(|key| key.split(':').nth(1)) {
         Some("research") => return enqueue_research(m, j, search_text(&current), speak),
         Some("draw") => {
-            return private_image(
-                m,
-                j,
-                key,
-                ImageRequest {
-                    prompt: short(&current, 2000),
-                    source: None,
-                },
-            )
-            .await;
+            return private_image(m, j, key, ImageAction::DrawWithContext, &current).await;
         }
         Some("remind") => return extract(m, j, &current, key, true, speak).await,
-        Some("edit") => {
-            if let Some(source) = contextual_photo(m, j)? {
-                return private_image(
-                    m,
-                    j,
-                    key,
-                    ImageRequest {
-                        prompt: short(&current, 2000),
-                        source: Some(source),
-                    },
-                )
-                .await;
-            }
-            return render_dm(
-                m,
-                j,
-                key,
-                "Reply to a photo or send one with /edit in its caption.",
-                vec![],
-            );
-        }
+        Some("edit") => return private_image(m, j, key, ImageAction::Edit, &current).await,
         _ => {}
     }
     if let Some(remaining) = current.strip_prefix("/remind ") {
@@ -820,17 +801,8 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
     if let Some(remaining) = current.strip_prefix("/note ") {
         return extract(m, j, remaining, key, false, speak).await;
     }
-    if let Some(prompt) = current.strip_prefix("/image ") {
-        return private_image(
-            m,
-            j,
-            key,
-            ImageRequest {
-                prompt: short(prompt, 2000),
-                source: None,
-            },
-        )
-        .await;
+    if let Some((action, prompt)) = ImageAction::command(&current) {
+        return private_image(m, j, key, action, prompt).await;
     }
     if let Some(query) = current
         .strip_prefix("/research ")
@@ -839,46 +811,29 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
     {
         return enqueue_research(m, j, search_text(query), speak);
     }
-    let input = private_input(m, j, &current)?;
-    let intent = m.intent(&input).await?;
-    if intent.as_deref() == Some("draw") {
-        return private_image(
-            m,
-            j,
-            key,
-            ImageRequest {
-                prompt: short(&current, 2000),
-                source: None,
-            },
-        )
-        .await;
+    let photo = contextual_photo(m, j)?;
+    let attached = j.event["message"]["photo"].is_array();
+    let mut input = private_input(m, j, &current)?;
+    if photo.is_some() {
+        input["photo_available"] = json!(true);
     }
-    if intent.as_deref() == Some("edit") {
-        if let Some(source) = contextual_photo(m, j)? {
-            return private_image(
-                m,
-                j,
-                key,
-                ImageRequest {
-                    prompt: short(&current, 2000),
-                    source: Some(source),
-                },
-            )
-            .await;
-        }
-        return render_dm(
-            m,
-            j,
-            key,
-            "Which photo should I edit? Send it or reply to a photo in this topic.",
-            vec![],
-        );
+    if attached {
+        input["photo_attached"] = json!(true);
+    }
+    let intent = m.intent(&input).await?;
+    if let Some(action) = intent.as_deref().and_then(ImageAction::from_intent) {
+        return private_image(m, j, key, action, &short(&current, 2000)).await;
+    }
+    if attached
+        && intent.as_deref() == Some("answer")
+        && let Some(id) = photo.as_deref()
+    {
+        return answer_photo(m, j, key, id, &current, speak).await;
     }
     if let Some(action @ ("note" | "remind")) = intent.as_deref() {
         return extract(m, j, &current, key, action == "remind", speak).await;
     }
-    let photo = contextual_photo(m, j)?;
-    let route=at_stage(m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Decide if the current request calls for research or depends on current facts. Write a standalone query in the owner's language using public facts only. Omit private information and user-supplied links. Set photo true only if the request clearly refers to an image available in this topic. If the current request explicitly asks to generate or edit an image, make a note, or schedule a reminder, set action to draw, edit, note or remind respectively, otherwise null."),input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]},"photo":{"type":"boolean"},"action":{"type":["string","null"],"enum":["draw","edit","note","remind",null]}}),&["search","query","photo","action"]))).await,"Question routing")?;
+    let route=at_stage(m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Decide if the current request calls for research or depends on current facts. Write a standalone query in the owner's language using public facts only. Omit private information and user-supplied links. Set photo true only if the request clearly refers to an image available in this topic. Use draw for a new image, draw_reference for a new image based on the available or explicitly mentioned photo, edit for changes to the photo itself, note or remind for those actions, and null otherwise. A question about an attached photo is photo analysis."),input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]},"photo":{"type":"boolean"},"action":{"type":["string","null"],"enum":["draw","draw_reference","edit","note","remind",null]}}),&["search","query","photo","action"]))).await,"Question routing")?;
     let decision: PrivateRoute = at_stage(
         plain(&route).and_then(|text| {
             serde_json::from_str(text).map_err(|_| {
@@ -887,41 +842,23 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
         }),
         "Question routing",
     )?;
-    match decision.action.as_deref() {
-        Some("draw") => {
-            return private_image(
-                m,
-                j,
-                key,
-                ImageRequest {
-                    prompt: short(&current, 2000),
-                    source: None,
-                },
-            )
-            .await;
-        }
-        Some("edit") => {
-            if let Some(id) = photo.as_ref() {
-                return private_image(
-                    m,
-                    j,
-                    key,
-                    ImageRequest {
-                        prompt: short(&current, 2000),
-                        source: Some(id.clone()),
-                    },
-                )
-                .await;
-            }
-            return render_dm(m, j, key, "Which photo should I edit?", vec![]);
-        }
-        Some(action @ ("note" | "remind")) => {
-            return extract(m, j, &current, key, action == "remind", speak).await;
-        }
-        _ => {}
+    if let Some(action) = decision
+        .action
+        .as_deref()
+        .and_then(ImageAction::from_intent)
+    {
+        let action = if matches!(action, ImageAction::Draw) && decision.photo {
+            ImageAction::Reference
+        } else {
+            action
+        };
+        return private_image(m, j, key, action, &short(&current, 2000)).await;
     }
-    if decision.photo
-        && let Some(id) = photo
+    if let Some(action @ ("note" | "remind")) = decision.action.as_deref() {
+        return extract(m, j, &current, key, action == "remind", speak).await;
+    }
+    if let Some(id) = photo
+        && (attached || decision.photo)
     {
         return answer_photo(m, j, key, &id, &current, speak).await;
     }
@@ -2412,6 +2349,154 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(output_file, "recent-output");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn image_actions_send_reference_bytes_for_captions_and_followups() -> Result<()> {
+        for (attached, reference, use_decisions) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let mut f = Fixture::new()?;
+            f.config.decisions_enabled = use_decisions;
+            let intent = if reference { "draw_reference" } else { "edit" };
+            let prompt = if reference {
+                "Draw a new scene using this as a reference"
+            } else {
+                "Make the background blue"
+            };
+            let route = if use_decisions {
+                json!({"answers":[{"choice":intent,"confidence":0.98}],"usage":{"input_tokens":100}})
+            } else {
+                text_response(
+                    &json!({"search":false,"query":null,"photo":true,"action":intent}).to_string(),
+                )
+            };
+            let raw = |v: Value| v.to_string().into_bytes();
+            let jpeg = b"\xff\xd8\xffreference-photo";
+            let responses = [
+                (200, raw(route)),
+                (
+                    200,
+                    raw(
+                        json!({"ok":true,"result":{"file_path":"photo/reference.jpg","file_size":jpeg.len()}}),
+                    ),
+                ),
+                (200, jpeg.to_vec()),
+                (
+                    200,
+                    raw(json!({"data":[{"b64_json":STANDARD.encode(jpeg)}]})),
+                ),
+            ];
+            let (base, server) = mock_http_raw(responses, move |i, request, bytes| match i {
+                0 => {
+                    let path = if use_decisions {
+                        "/decisions"
+                    } else {
+                        "/responses"
+                    };
+                    assert_eq!(request.split_whitespace().nth(1), Some(path));
+                    assert!(String::from_utf8_lossy(bytes).contains("photo_available"));
+                }
+                1 => {
+                    assert!(request.starts_with("POST /botdummy/getFile "));
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(bytes).unwrap()["file_id"],
+                        "photo-source"
+                    );
+                }
+                2 => assert!(request.starts_with("GET /file/botdummy/photo/reference.jpg ")),
+                _ => {
+                    assert!(request.starts_with("POST /images/edits "));
+                    assert!(bytes.windows(jpeg.len()).any(|window| window == jpeg));
+                    let body = String::from_utf8_lossy(bytes);
+                    assert!(body.contains(prompt));
+                    assert_eq!(body.contains("visual reference for a new image"), reference);
+                }
+            })?;
+            f.api.use_mock_telegram(base.clone());
+            f.api.use_mock_openai(base);
+            let mut photo = json!({"message_id":10,"message_thread_id":7,"chat":{"type":"private","id":101},
+                "from":{"id":101},"photo":[{"file_id":"photo-source"}]});
+            if attached {
+                photo["caption"] = json!(prompt);
+            }
+            f.db.ingest(&f.config, &[json!({"update_id":20,"message":photo})])?;
+            let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+            private(&f.model().for_job(job.id, false), &mut job).await?;
+            if !attached {
+                let ack = f.db.next_outbound()?.unwrap();
+                assert!(
+                    ack.body["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Photo received")
+                );
+                f.db.ingest(
+                    &f.config,
+                    &[
+                        json!({"update_id":21,"message":{"message_id":12,"message_thread_id":7,
+                    "chat":{"type":"private","id":101},"from":{"id":101},"text":prompt}}),
+                    ],
+                )?;
+                let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+                private(&f.model().for_job(job.id, false), &mut job).await?;
+            }
+            server.join().unwrap();
+            let image = f.db.next_outbound()?.unwrap();
+            assert_eq!(image.method, "sendPhoto");
+            assert_eq!(image.body["message_thread_id"], 7);
+            assert_eq!(
+                image.body["caption"],
+                if reference {
+                    "Generated image from reference"
+                } else {
+                    "Edited image"
+                }
+            );
+            assert!(f.db.next_outbound()?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn captioned_photo_question_still_uses_vision() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let raw = |v: Value| v.to_string().into_bytes();
+        let replies = [
+            (
+                200,
+                raw(text_response(
+                    r#"{"search":false,"query":null,"photo":true,"action":null}"#,
+                )),
+            ),
+            (
+                200,
+                raw(json!({"ok":true,"result":{"file_path":"photo/example.jpg"}})),
+            ),
+            (200, b"\xff\xd8\xffvision".to_vec()),
+            (200, raw(text_response("A bicycle."))),
+        ];
+        let (base, server) = mock_http_raw(replies, |i, request, bytes| {
+            if i == 3 {
+                assert!(request.starts_with("POST /responses "));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(bytes).unwrap()["input"][0]["content"][1]["type"],
+                    "input_image"
+                );
+            }
+        })?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        f.db.ingest(&f.config,&[json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,
+            "chat":{"type":"private","id":101},"from":{"id":101},"photo":[{"file_id":"photo"}],"caption":"What is pictured?"}})])?;
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model().for_job(job.id, false), &mut job).await?;
+        server.join().unwrap();
+        assert_eq!(f.db.next_outbound()?.unwrap().body["text"], "A bicycle.");
         Ok(())
     }
 

@@ -58,6 +58,8 @@ BotFather’da botun özel sohbet konularını etkinleştirin. Otomatik olarak y
 
 `$HELPER_HOME/config.toml` içinde `private_history_messages = 10` ayarını kullanın. Aralık 0–30’dur ve 0 geçmişi kapatır. Helper aynı konudaki en çok bu kadar önceki iletiyi kullanır. Metin, ses dökümü ve Telegram’ın teslimini onayladığı içerikli bot yanıtları dahildir. Geçmiş yeni işlenen iletilerle başlar ve yedi gün sonra sona erer. Komutlar, kendiliğinden gelen uyarılar ve hatırlatıcı bildirimleri sayılmaz. Ana sohbetin geçmişi ayrıdır. Onaylanan hatırlatıcılar ilk konuya, kendiliğinden gelen moderasyon uyarıları ana sohbete gider.
 Sahibin özel sohbetinde düşük kalitede bir 1024×1024 JPEG oluşturmak için `/image <description>` gönderin. Fotoğrafı düzenlemek için açıklamasına `/edit <changes>` yazın veya aynı konudaki fotoğrafı bu komutla yanıtlayın. API projesinde görsel üretimini açın ve anahtar kısıtlıysa üretim ve düzenleme uç noktalarına izin verin. Her yanıt tahmini OpenAI maliyetini gösterir. Ana özel sohbette sabitlenen mesajda Helper özel bütçesinin kalanı görünür.
+
+Bir referanstan görsel üretmek veya fotoğrafı düzenlemek için açıklamaya talimat yazın ya da önce fotoğrafı, sonra talimatı aynı konuda gönderin. Üretim için `/image`, düzenleme için `/edit` kullanın. Sıfırdan üretmek için yeni konu açın.
 `/new`, konu düğmeleri veya yazılı ve sesli istekler kullanın. Helper güncel bilgileri araştırır ve bağlantılarla yanıtlar. Kısıtlı anahtarlar için Decisions ve Chat Completions izinlerini açın. Açıklamasız fotoğrafı aynı konuda sorun. İletilen ses kaydı, döküm ulaştıktan sonra silinir. Açık hatırlatıcılar hemen planlanır. İstek başına sınır özel sohbette 10 ABD doları ve herkese açık sohbette 0,50 ABD dolarıdır.
 
 ## Herkese açık tartışmayı etkinleştirme

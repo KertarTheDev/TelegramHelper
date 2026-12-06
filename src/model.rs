@@ -461,7 +461,14 @@ impl<'a> Model<'a> {
                 "research",
                 "Requires checking public sources, current facts, prices or historical evidence",
             ),
-            ("draw", "Clearly asks to generate a new image"),
+            (
+                "draw",
+                "Clearly asks to generate a new image without using a photo reference",
+            ),
+            (
+                "draw_reference",
+                "Clearly asks for a new image using an attached or previously supplied photo as a reference",
+            ),
             ("edit", "Clearly asks to edit a photo"),
             ("note", "Asks to make a note or transcript"),
             ("remind", "Clearly asks for a future notification"),
