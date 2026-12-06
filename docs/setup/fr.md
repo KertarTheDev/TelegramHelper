@@ -50,7 +50,7 @@ docker compose up -d helper
 docker compose logs --tail=50 helper
 ```
 
-Envoyez une question, une photo et un message vocal. Confirmez un rappel de test, redémarrez Helper et vérifiez sa réception. Utilisez `/remind task and date/time` si vous devez préciser les détails et `/reminders` pour afficher ou annuler les rappels.
+Envoyez une question, une photo et un message vocal. Programmez un rappel de test, redémarrez Helper et vérifiez sa réception. Utilisez `/remind task and date/time` si vous devez préciser les détails et `/reminders` pour afficher ou annuler les rappels.
 
 ## Activer les sujets et l’historique privés
 
@@ -58,6 +58,7 @@ Activez les sujets privés du bot dans BotFather. Envoyez une question, une phot
 
 Dans `$HELPER_HOME/config.toml`, réglez `private_history_messages = 10`. La valeur va de 0 à 30. La valeur 0 désactive l’historique. Helper utilise jusqu’à ce nombre de messages antérieurs du même sujet, dont les textes, transcriptions et réponses substantielles dont Telegram a confirmé la remise. L’historique commence avec les nouveaux messages traités et expire au bout de sept jours. Les commandes, alertes spontanées et notifications de rappel en sont exclues. La discussion principale a son propre historique. Les rappels confirmés reviennent au sujet d’origine et les alertes spontanées de modération vont dans la discussion principale.
 Dans le chat privé du propriétaire, envoyez `/image <description>` pour générer un JPEG de 1024×1024 en basse qualité. Pour modifier une photo, envoyez-la avec `/edit <changes>` en légende ou répondez avec cette commande à une photo du même sujet. Activez la génération d’images pour le projet API et autorisez les points de terminaison de génération et de modification si la clé est restreinte. Le reçu indique le coût estimé en dollars américains et le budget privé Helper restant pour la période de crédit actuelle.
+Utilisez `/new`, les boutons du sujet ou une demande par texte ou voix. Helper recherche les informations actuelles et répond avec des liens. Autorisez Decisions et Chat Completions pour une clé restreinte. Posez vos questions sur une photo sans légende dans le même sujet. L’audio transféré est supprimé après livraison de sa transcription. Les rappels clairs sont programmés immédiatement. Le plafond est de 10 USD par demande privée et 0,50 USD par demande publique.
 
 ## Activer la discussion publique
 

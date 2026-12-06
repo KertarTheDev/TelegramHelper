@@ -50,7 +50,7 @@ docker compose up -d helper
 docker compose logs --tail=50 helper
 ```
 
-Invia una domanda, una foto e un messaggio vocale. Conferma un promemoria di test, riavvia Helper e controlla la consegna. Usa `/remind task and date/time` per chiarire i dettagli e `/reminders` per visualizzare o annullare promemoria.
+Invia una domanda, una foto e un messaggio vocale. Programma un promemoria di test, riavvia Helper e controlla la consegna. Usa `/remind task and date/time` per chiarire i dettagli e `/reminders` per visualizzare o annullare promemoria.
 
 ## Abilitare argomenti e cronologia privati
 
@@ -58,6 +58,7 @@ Attiva gli argomenti per le chat private del bot in BotFather. Invia una domanda
 
 Imposta `private_history_messages = 10` in `$HELPER_HOME/config.toml`. Sono ammessi i valori da 0 a 30. Il valore 0 disattiva la memoria. Helper usa fino a quel numero di messaggi precedenti dello stesso argomento, inclusi testi, trascrizioni e risposte sostanziali consegnate secondo Telegram. La cronologia parte dai nuovi messaggi elaborati e scade dopo sette giorni. Esclude comandi, avvisi spontanei e notifiche dei promemoria. La chat principale ha una cronologia separata. I promemoria confermati tornano all’argomento di origine e gli avvisi spontanei di moderazione vanno nella chat principale.
 Nella chat privata del proprietario, invia `/image <description>` per generare un JPEG 1024×1024 di qualità bassa. Per modificare una foto, inviala con `/edit <changes>` nella didascalia o rispondi con quel comando a una foto nello stesso argomento. Attiva la generazione di immagini nel progetto API e autorizza gli endpoint di generazione e modifica se la chiave è limitata. La ricevuta mostra il costo stimato in USD e il budget privato di Helper rimanente nel periodo di credito attuale.
+Usa `/new`, i pulsanti del tema o una richiesta di testo o vocale. Helper ricerca informazioni aggiornate e risponde con link. Autorizza Decisions e Chat Completions sulle chiavi limitate. Chiedi delle foto senza didascalia nello stesso tema. L’audio inoltrato viene eliminato dopo la consegna della trascrizione. I promemoria chiari vengono programmati subito. Il limite per richiesta è di 10 USD nel privato e 0,50 USD nel pubblico.
 
 ## Abilitare la discussione pubblica
 

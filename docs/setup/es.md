@@ -50,7 +50,7 @@ docker compose up -d helper
 docker compose logs --tail=50 helper
 ```
 
-Envía una pregunta, una foto y un audio. Confirma un recordatorio de prueba, reinicia Helper y comprueba la entrega. Usa `/remind task and date/time` para aclarar los detalles y `/reminders` para ver o cancelar recordatorios.
+Envía una pregunta, una foto y un audio. Programa un recordatorio de prueba, reinicia Helper y comprueba la entrega. Usa `/remind task and date/time` para aclarar los detalles y `/reminders` para ver o cancelar recordatorios.
 
 ## Habilitar temas privados e historial
 
@@ -58,6 +58,7 @@ Activa los temas de chats privados del bot en BotFather. Envía una pregunta, fo
 
 En `$HELPER_HOME/config.toml`, define `private_history_messages = 10`. Puedes elegir de 0 a 30. El 0 desactiva el historial. Helper usa hasta ese número de mensajes previos del mismo tema, incluidos textos, transcripciones y respuestas útiles cuya entrega haya confirmado Telegram. Solo incluye mensajes nuevos procesados por el bot y caduca a los siete días. No incluye comandos, avisos espontáneos ni notificaciones de recordatorios. El chat principal tiene su propio historial. Los recordatorios confirmados llegan al tema de origen y los avisos espontáneos de moderación al chat principal.
 En el chat privado del propietario, envía `/image <description>` para generar un JPEG de 1024×1024 y calidad baja. Para editar una foto, envíala con el pie `/edit <changes>` o responde con ese comando a una foto del mismo tema. Activa la generación de imágenes en el proyecto API y autoriza los endpoints de generación y edición si la clave tiene restricciones. El recibo muestra el coste estimado en USD y el presupuesto privado restante de Helper para el periodo de crédito actual.
+Usa `/new`, los botones del tema o una petición de texto o voz. Helper investiga las preguntas actuales y responde con enlaces. Autoriza Decisions y Chat Completions en claves restringidas. Pregunta por fotos sin pie en el mismo tema. El audio reenviado se borra tras entregar la transcripción. Los recordatorios claros se programan de inmediato. El límite por petición es de US$10 en privado y US$0,50 en público.
 
 ## Habilitar la discusión pública
 

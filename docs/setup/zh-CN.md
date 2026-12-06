@@ -50,7 +50,7 @@ docker compose up -d helper
 docker compose logs --tail=50 helper
 ```
 
-发送文字问题、照片和语音。确认一条测试提醒，重启 Helper，然后在私聊检查是否送达。需要补充详情时使用 `/remind task and date/time`，查看或取消待发送提醒时使用 `/reminders`。
+发送文字问题、照片和语音。安排一条测试提醒，重启 Helper，然后在私聊检查是否送达。需要补充详情时使用 `/remind task and date/time`，查看或取消待发送提醒时使用 `/reminders`。
 
 ## 启用私聊话题和历史
 
@@ -58,6 +58,7 @@ docker compose logs --tail=50 helper
 
 在 `$HELPER_HOME/config.toml` 中设置 `private_history_messages = 10`。可取 0–30，设为 0 时关闭历史。Helper 最多使用同一话题中相应数量的先前对话消息，包括文字、语音转录及 Telegram 已确认送达的实质回复。历史从新处理的消息开始，七天后过期。命令、主动警示和定时提醒通知不计入历史。主聊天有独立历史。确认后的提醒发回原话题，主动审核警示发到主聊天。
 在所有者私聊中发送 `/image <description>`，生成一张低质量的 1024×1024 JPEG。要编辑照片，请在照片说明中写入 `/edit <changes>`，或用该命令回复同一话题中的照片。在 API 项目中启用图像生成。如果密钥受限，请授予图像生成和编辑端点的访问权限。回执显示以美元计的预估费用和当前额度周期内 Helper 的剩余私用预算。
+使用 `/new`、话题按钮，或发送文字和语音请求。Helper 会搜索最新信息并附上链接。受限 OpenAI 密钥需允许 Decisions 和 Chat Completions。对没有说明的照片，请在同一话题内提问。转发的音频仅在转录送达后删除。明确的提醒会立即安排。每项请求默认上限为私人 10 美元、公开 0.50 美元。
 
 ## 启用公开讨论
 

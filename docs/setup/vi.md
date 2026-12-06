@@ -50,7 +50,7 @@ docker compose up -d helper
 docker compose logs --tail=50 helper
 ```
 
-Gửi câu hỏi văn bản, ảnh và tin nhắn thoại. Xác nhận lời nhắc thử, khởi động lại Helper và kiểm tra nhận tin trong chat riêng. Dùng `/remind task and date/time` để làm rõ chi tiết và `/reminders` để xem hoặc hủy lời nhắc.
+Gửi câu hỏi văn bản, ảnh và tin nhắn thoại. Lên lịch lời nhắc thử, khởi động lại Helper và kiểm tra nhận tin trong chat riêng. Dùng `/remind task and date/time` để làm rõ chi tiết và `/reminders` để xem hoặc hủy lời nhắc.
 
 ## Bật chủ đề và lịch sử riêng tư
 
@@ -58,6 +58,7 @@ Bật chủ đề riêng tư của bot trong BotFather. Gửi câu hỏi, ảnh 
 
 Đặt `private_history_messages = 10` trong `$HELPER_HOME/config.toml`. Giá trị hợp lệ là 0–30, trong đó 0 tắt lịch sử. Helper dùng tối đa số tin nhắn trước đó trong cùng chủ đề, gồm văn bản, bản chép lời và phản hồi có nội dung mà Telegram đã xác nhận gửi thành công. Lịch sử bắt đầu từ tin nhắn mới được xử lý và hết hạn sau bảy ngày. Lệnh, cảnh báo tự động và thông báo nhắc việc không được tính. Cuộc trò chuyện chính có lịch sử riêng. Lời nhắc đã duyệt đến chủ đề gốc, còn cảnh báo kiểm duyệt tự động đến cuộc trò chuyện chính.
 Trong cuộc trò chuyện riêng của chủ sở hữu, gửi `/image <description>` để tạo một JPEG 1024×1024 chất lượng thấp. Để chỉnh sửa, gửi ảnh với chú thích `/edit <changes>` hoặc dùng lệnh đó để trả lời một ảnh trong cùng chủ đề. Bật tạo ảnh trong dự án API và cấp quyền cho các điểm cuối tạo và chỉnh sửa ảnh nếu khóa bị giới hạn. Biên nhận hiển thị chi phí ước tính bằng USD và ngân sách riêng còn lại của Helper trong kỳ tín dụng hiện tại.
+Dùng `/new`, các nút trong chủ đề hoặc gửi yêu cầu bằng văn bản hay giọng nói. Helper tìm thông tin hiện tại và trả lời kèm liên kết. Cấp quyền Decisions và Chat Completions cho khóa bị giới hạn. Hỏi về ảnh không chú thích trong cùng chủ đề. Âm thanh chuyển tiếp được xóa sau khi bản chép lời được gửi thành công. Lời nhắc rõ ràng được lên lịch ngay. Giới hạn mỗi yêu cầu là US$10 trong chat riêng và US$0,50 ở nơi công khai.
 
 ## Bật thảo luận công khai
 

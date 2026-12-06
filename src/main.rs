@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod model;
+mod research;
 mod store;
 
 use chrono::Utc;
@@ -19,10 +20,13 @@ struct Config {
     channel_id: i64,
     discussion_id: i64,
     public_enabled: bool,
+    decisions_enabled: bool,
     timezone: Tz,
     period_start: i64,
     period_end: i64,
     private_cents: i64,
+    private_request_cents: i64,
+    public_request_cents: i64,
     public_cents: i64,
     classification_cents: i64,
     private_history_messages: i64,
@@ -44,10 +48,13 @@ impl Default for Config {
             channel_id: 0,
             discussion_id: 0,
             public_enabled: false,
+            decisions_enabled: true,
             timezone: chrono_tz::UTC,
             period_start: 0,
             period_end: 0,
             private_cents: 1500,
+            private_request_cents: 1000,
+            public_request_cents: 50,
             public_cents: 700,
             classification_cents: 300,
             private_history_messages: 10,
@@ -70,6 +77,11 @@ impl Config {
         }
         if !(0..=30).contains(&self.private_history_messages) {
             return Err("private_history_messages must be between 0 and 30".into());
+        }
+        if !(1..=2500).contains(&self.private_request_cents)
+            || !(1..=2500).contains(&self.public_request_cents)
+        {
+            return Err("invalid per-request budget limits".into());
         }
         let caps = [
             self.private_cents,

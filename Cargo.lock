@@ -384,6 +384,7 @@ dependencies = [
  "fs2",
  "getrandom 0.4.3",
  "httpdate",
+ "local-agent-core",
  "reqwest",
  "rusqlite",
  "serde",
@@ -747,6 +748,15 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+
+[[package]]
+name = "local-agent-core"
+version = "0.1.0"
+source = "git+https://github.com/KertarTheDev/RustE.git?rev=cc97d399b27fcdef99c38c33a82705573ab030d8#cc97d399b27fcdef99c38c33a82705573ab030d8"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "log"

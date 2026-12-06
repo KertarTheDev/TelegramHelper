@@ -58,10 +58,6 @@ impl fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 impl Failure {
-    pub fn web_tool_rejected(&self) -> bool {
-        matches!(self.status, 400 | 422) && self.code == WEB_TOOL_REJECTED
-    }
-
     pub fn definitely_rejected(&self) -> bool {
         matches!(
             self.status,
@@ -97,8 +93,24 @@ impl Api {
             .json(&payload);
         telegram_result(response(req).await?)
     }
-    pub async fn send_photo(&self, payload: &Value) -> Result<Value> {
-        let bytes = decode_image(payload["image"].as_str().ok_or("missing queued image")?)?;
+    pub async fn send_media(&self, method: &str, payload: &Value) -> Result<Value> {
+        let encoded = payload["image"].as_str().ok_or("missing media")?;
+        let (bytes, field, filename, mime) = match method {
+            "sendPhoto" => (decode_image(encoded)?, "photo", "helper.jpg", "image/jpeg"),
+            "sendVoice" if encoded.len() <= 2_000_000 => (
+                STANDARD.decode(encoded)?,
+                "voice",
+                "reply.mp3",
+                "audio/mpeg",
+            ),
+            "sendDocument" if encoded.len() <= 350_000 => (
+                STANDARD.decode(encoded)?,
+                "document",
+                "transcript.txt",
+                "text/plain",
+            ),
+            _ => return Err("unsupported media delivery".into()),
+        };
         let chat = payload["chat_id"]
             .as_i64()
             .ok_or("missing photo destination")?;
@@ -107,10 +119,8 @@ impl Api {
             .text("chat_id", chat.to_string())
             .text("caption", caption.to_owned())
             .part(
-                "photo",
-                Part::bytes(bytes)
-                    .file_name("helper.jpg")
-                    .mime_str("image/jpeg")?,
+                field,
+                Part::bytes(bytes).file_name(filename).mime_str(mime)?,
             );
         if let Some(topic) = payload["message_thread_id"].as_i64() {
             form = form.text("message_thread_id", topic.to_string());
@@ -118,7 +128,7 @@ impl Api {
         let req = self
             .client
             .post(format!(
-                "{}/bot{}/sendPhoto",
+                "{}/bot{}/{method}",
                 self.telegram_base, self.telegram
             ))
             .multipart(form);
@@ -263,16 +273,14 @@ impl Api {
         }
         bounded(resp, cap).await
     }
-    pub async fn transcribe(&self, model: &str, bytes: Vec<u8>) -> Result<Value> {
-        let audio = reqwest::multipart::Part::bytes(bytes)
-            .file_name("voice.ogg")
-            .mime_str("audio/ogg")?;
-        let form = reqwest::multipart::Form::new()
+    pub async fn transcribe(&self, model: &str, bytes: Vec<u8>, format: &str) -> Result<Value> {
+        let audio = Part::bytes(bytes).file_name(format!("recording.{format}"));
+        let form = Form::new()
             .text("model", model.to_owned())
             .part("file", audio);
         response(
             self.client
-                .post("https://api.openai.com/v1/audio/transcriptions")
+                .post(format!("{}/audio/transcriptions", self.openai_base))
                 .bearer_auth(&self.openai)
                 .multipart(form),
         )

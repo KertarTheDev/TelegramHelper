@@ -9,10 +9,13 @@ timezone = "UTC"
 period_start = 0
 period_end = 0
 private_cents = 1500
+private_request_cents = 1000
+public_request_cents = 50
 public_cents = 700
 classification_cents = 300
 # Previous private messages per topic. Set to 0 to disable memory.
 private_history_messages = 10
+decisions_enabled = true
 
 # Optional overrides must use an implemented model and pricing profile.
 intent_model = "gpt-6-luna"

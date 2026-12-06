@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+local-agent-core = { git = "https://github.com/KertarTheDev/RustE.git", rev = "cc97d399b27fcdef99c38c33a82705573ab030d8" }
 base64 = "0.22.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

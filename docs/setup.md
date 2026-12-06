@@ -48,7 +48,7 @@ docker compose up -d helper
 docker compose logs --tail=50 helper
 ```
 
-Send a text question, a photo, and a voice note. Confirm a test reminder, restart Helper, and check delivery in the DM. Use `/remind task and date/time` if clarification is needed, and `/reminders` to list or cancel pending reminders.
+Send a text question, a photo, and a voice note. Schedule a test reminder, restart Helper, and check delivery in the DM. Use `/remind task and date/time` if clarification is needed, and `/reminders` to list or cancel pending reminders.
 
 ## Enable private topics and memory
 
@@ -56,6 +56,7 @@ Enable topics for the bot’s private chats in BotFather. Send a question, photo
 
 In `$HELPER_HOME/config.toml`, set `private_history_messages = 10` to change the default window. Allowed values are 0–30 and 0 disables memory. Helper remembers up to that many preceding conversation messages in the same topic, including your text or voice transcripts and substantive bot replies that Telegram confirmed. History starts with new messages processed by Helper and expires after seven days. Commands, unsolicited alerts, and scheduled reminder notifications are outside the history window. The main chat has a separate history. Confirmed reminders return to their original topic, while unsolicited moderation alerts go to the main chat.
 In the owner DM, send `/image <description>` to generate one low-quality 1024×1024 JPEG. To edit a photo, send it with `/edit <changes>` in its caption or reply to a photo in the same topic with that command. Enable Image generation for the API project and allow access to the Images generation and edit endpoints if the key is restricted. The receipt shows estimated US dollars used and the amount left in Helper’s configured private budget for the current credit period.
+Use `/new` or the topic buttons, or ask in text or voice. Helper researches current questions before answering with links. Allow Decisions and Chat Completions on restricted OpenAI keys for automatic routing and spoken replies. Ask about an uncaptioned photo in the same topic. Forwarded audio is deleted only after the transcript is delivered. Clear reminders are scheduled immediately. The per-request caps default to US$10 in private and US$0.50 in public.
 
 ## Enable the public discussion
 

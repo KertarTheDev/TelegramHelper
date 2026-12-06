@@ -11,10 +11,12 @@ pub enum JobLane {
     OwnerRequest = 0,
     PublicComment = 1,
     OwnerControl = 2,
+    OwnerResearch = 3,
 }
 
 pub enum OwnerCommand {
     Help,
+    New,
     Status,
     Review,
     Reminders,
@@ -25,6 +27,7 @@ impl OwnerCommand {
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text {
             "/start" | "/help" => Self::Help,
+            "/new" => Self::New,
             "/status" => Self::Status,
             "/review" => Self::Review,
             "/reminders" => Self::Reminders,
@@ -66,25 +69,28 @@ impl Store {
         let this = Self(path);
         let mut db = this.conn()?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-        if version > 2 {
+        if version > 3 {
             return Err("database schema is newer than this Helper build".into());
         }
         if version == 0 {
             db.execute_batch("PRAGMA journal_mode=WAL;")?;
         }
-        if version < 2 {
+        if version < 3 {
             let migration = db.transaction()?;
             if version == 0 {
                 migration.execute_batch(include_str!("schema.sql"))?;
             }
-            migration.execute_batch(include_str!("private_topics.sql"))?;
+            if version < 2 {
+                migration.execute_batch(include_str!("private_topics.sql"))?;
+            }
+            migration.execute_batch(include_str!("assistant.sql"))?;
             migration.commit()?;
         }
         let recovery = db.transaction()?;
         recovery.execute_batch(
             "UPDATE jobs SET status='failed',event='null' WHERE status='running';
              UPDATE outbound SET status='uncertain' WHERE status='sending';
-             UPDATE outbound SET body='null' WHERE method='sendPhoto' AND status NOT IN ('queued','sending');
+             UPDATE outbound SET body='null' WHERE method IN ('sendPhoto','sendVoice','sendDocument') AND status NOT IN ('queued','sending');
              UPDATE reminders SET status='uncertain' WHERE status IN ('scheduled','sending')
                AND EXISTS(SELECT 1 FROM outbound WHERE key='reminder:'||reminders.token AND status='uncertain');",
         )?;
@@ -351,10 +357,12 @@ impl Store {
     pub fn purge(&self) -> Result<()> {
         self.conn()?.execute_batch(
             "DELETE FROM updates WHERE seen<unixepoch()-518400;
+             DELETE FROM research_events WHERE created<unixepoch()-86400;
+             DELETE FROM private_photos WHERE created<unixepoch()-604800;
              DELETE FROM private_history WHERE created<unixepoch()-604800;
              UPDATE outbound SET status='cancelled' WHERE status='queued'
                  AND key IN (SELECT 'reply:'||chat||':'||message FROM drafts WHERE status='approved' AND expires<=unixepoch());
-             UPDATE outbound SET status='cancelled',body='null' WHERE method='sendPhoto'
+             UPDATE outbound SET status='cancelled',body='null' WHERE method IN ('sendPhoto','sendVoice','sendDocument')
                  AND status='queued' AND json_extract(body,'$.expires_at')<=unixepoch();
              UPDATE drafts SET status='expired', body='' WHERE expires<=unixepoch() AND status IN ('pending','approved');
              UPDATE jobs SET status='failed',event='null' WHERE status='queued' AND created<unixepoch()-3600;

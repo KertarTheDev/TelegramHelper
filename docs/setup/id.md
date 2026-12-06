@@ -50,7 +50,7 @@ docker compose up -d helper
 docker compose logs --tail=50 helper
 ```
 
-Kirim pertanyaan teks, foto, dan pesan suara. Konfirmasi pengingat uji, mulai ulang Helper, dan periksa pengirimannya. Gunakan `/remind task and date/time` untuk melengkapi rincian dan `/reminders` untuk menampilkan atau membatalkan pengingat.
+Kirim pertanyaan teks, foto, dan pesan suara. Jadwalkan pengingat uji, mulai ulang Helper, dan periksa pengirimannya. Gunakan `/remind task and date/time` untuk melengkapi rincian dan `/reminders` untuk menampilkan atau membatalkan pengingat.
 
 ## Mengaktifkan topik dan riwayat pribadi
 
@@ -58,6 +58,7 @@ Aktifkan topik chat pribadi bot di BotFather. Kirim pertanyaan, foto, atau pesan
 
 Atur `private_history_messages = 10` di `$HELPER_HOME/config.toml`. Nilainya 0–30, dan 0 mematikan riwayat. Helper menggunakan hingga sejumlah itu pesan sebelumnya dari topik yang sama, termasuk teks, transkrip dan jawaban substantif yang pengirimannya dikonfirmasi Telegram. Riwayat mulai dari pesan baru yang diproses dan kedaluwarsa setelah tujuh hari. Perintah, peringatan spontan dan notifikasi pengingat tidak dihitung. Chat utama memiliki riwayat tersendiri. Pengingat terkonfirmasi kembali ke topik asal, sedangkan peringatan moderasi spontan masuk chat utama.
 Di chat pribadi pemilik, kirim `/image <description>` untuk membuat satu JPEG 1024×1024 berkualitas rendah. Untuk mengedit foto, kirim foto dengan caption `/edit <changes>` atau balas foto di topik yang sama dengan perintah itu. Aktifkan pembuatan gambar di proyek API dan izinkan endpoint pembuatan serta pengeditan gambar jika kunci dibatasi. Tanda terima menunjukkan perkiraan biaya dalam dolar AS dan sisa anggaran pribadi Helper untuk periode kredit saat ini.
+Gunakan `/new`, tombol topik, atau permintaan teks maupun suara. Helper mencari informasi terkini dan menjawab dengan tautan. Izinkan Decisions dan Chat Completions pada kunci terbatas. Tanyakan foto tanpa keterangan di topik yang sama. Audio terusan dihapus setelah transkrip terkirim. Pengingat yang jelas langsung dijadwalkan. Batas per permintaan adalah US$10 untuk chat pribadi dan US$0,50 untuk publik.
 
 ## Mengaktifkan diskusi publik
 

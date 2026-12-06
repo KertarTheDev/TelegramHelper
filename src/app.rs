@@ -2,10 +2,10 @@ use crate::{
     Config, Result,
     api::{Api, Failure, PHOTO_INPUT_LIMIT, is_jpeg},
     model::{
-        AllocationUnavailable, Bucket, Mode, Model, ResponseIssue, cited, output,
+        AllocationUnavailable, Bucket, CreditEstimate, Mode, Model, ResponseIssue, output,
         private_budget_remaining, schema, search_text,
     },
-    nonce, now,
+    nonce, now, research,
     store::{
         Job, JobLane, OwnerCommand, Store, dm, dm_payload, private_topic, queue_delivery, remember,
         remember_delivery, send, send_conversation, verified_owner_message, verified_root,
@@ -107,6 +107,7 @@ pub async fn run(api: Api, cfg: Config, db: Store) -> Result<()> {
     tokio::select! {
         result=poll(&api,&cfg,&db)=>result,
         result=worker(&model,JobLane::OwnerRequest)=>result,
+        result=worker(&model,JobLane::OwnerResearch)=>result,
         result=worker(&model,JobLane::PublicComment)=>result,
         result=worker(&model,JobLane::OwnerControl)=>result,
         result=dispatch(&api,&cfg,&db)=>result,
@@ -149,11 +150,22 @@ async fn worker(model: &Model<'_>, lane: JobLane) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let job_model = Model::new(model.api, model.cfg, model.db);
+        let origin = if matches!(lane, JobLane::PublicComment) {
+            model.db.conn()?.query_row(
+                "SELECT min(id) FROM jobs WHERE lane=?1 AND chat=?2 AND message=?3",
+                params![lane as i64, job.chat, job.message],
+                |r| r.get(0),
+            )?
+        } else {
+            job.event["research"]["origin"].as_i64().unwrap_or(job.id)
+        };
+        let job_model = Model::new(model.api, model.cfg, model.db)
+            .for_job(origin, matches!(lane, JobLane::PublicComment));
         let model = &job_model;
         let result = match lane {
             JobLane::OwnerRequest => private(model, &mut job).await,
-            JobLane::OwnerControl => owner_control(model, &job).await,
+            JobLane::OwnerResearch => private_research(model, &job).await,
+            JobLane::OwnerControl => owner_control(model, &mut job).await,
             JobLane::PublicComment => public(model, &job).await,
         };
         if let Err(err) = &result {
@@ -343,20 +355,24 @@ fn plain(result: &Value) -> Result<&str> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "empty response".into())
 }
-async fn owner_control(m: &Model<'_>, j: &Job) -> Result<()> {
+async fn owner_control(m: &Model<'_>, j: &mut Job) -> Result<()> {
     if !j.event["callback_query"].is_null() {
         return callback(m, j).await;
+    }
+    if !verified_owner_message(&j.event["message"], m.cfg) {
+        return Ok(());
     }
     let text = j.event["message"]["text"].as_str().unwrap_or("");
     let key = format!("dm-{}-{}", j.chat, j.message);
     match OwnerCommand::parse(text).ok_or("unrecognized owner control")? {
-        OwnerCommand::Help => render_dm(
-            m,
-            j,
-            &key,
-            "Send me a question, photo, or voice message. When private topics are enabled, start a conversation in the main chat and follow up in its topic.\n\nGenerate an image with /image followed by a description. Edit a photo by replying to it with /edit followed by your changes, or use /edit in the photo caption. Each request creates one square image and uses your private budget.\n\nCommands: /status, /review, /reminders, /pause, /resume.",
-            vec![],
-        ),
+        OwnerCommand::Help => send(&m.db.conn()?, &key, 2, &topic_menu(m.cfg, j.owner_topic())),
+        OwnerCommand::New => {
+            open_private_topic(m, j, &key, "Conversation").await?;
+            if j.created_topic.is_none() {
+                return send(&m.db.conn()?, &key, 2, &topic_menu(m.cfg, j.owner_topic()));
+            }
+            Ok(())
+        }
         OwnerCommand::Status => status(m, j, &key),
         OwnerCommand::Review => review(m, j, &key),
         OwnerCommand::Reminders => reminders(m, j, &key),
@@ -371,6 +387,19 @@ async fn owner_control(m: &Model<'_>, j: &Job) -> Result<()> {
             render_dm(m, j, &key, text, vec![])
         }
     }
+}
+
+fn topic_menu(c: &Config, topic: i64) -> Value {
+    let mut body = dm_payload(
+        c,
+        topic,
+        "Send me a question, photo, or voice message. Choose an action or ask in your own words. Commands include /new, /research, /image, /edit, /remind, /status, /review, and /reminders.",
+    );
+    body["reply_markup"] = json!({"inline_keyboard":[
+        [{"text":"Research","callback_data":"menu:research"},{"text":"Draw","callback_data":"menu:draw"}],
+        [{"text":"Edit photo","callback_data":"menu:edit"},{"text":"Reminder","callback_data":"menu:remind"},{"text":"Help","callback_data":"menu:help"}]
+    ]});
+    body
 }
 
 async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) -> Result<()> {
@@ -393,14 +422,16 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
     j.created_topic = Some(topic);
     let mut db = m.db.conn()?;
     let tx = db.transaction()?;
-    queue_delivery(
-        &tx,
-        &format!("{key}-starter"),
-        2,
-        "copyMessage",
-        &json!({"chat_id":m.cfg.owner_chat_id,"from_chat_id":m.cfg.owner_chat_id,
+    if j.event["message"]["text"] != "/new" && !forwarded_audio(&j.event["message"]) {
+        queue_delivery(
+            &tx,
+            &format!("{key}-starter"),
+            2,
+            "copyMessage",
+            &json!({"chat_id":m.cfg.owner_chat_id,"from_chat_id":m.cfg.owner_chat_id,
             "message_id":j.message,"message_thread_id":topic,"disable_notification":true}),
-    )?;
+        )?;
+    }
     let mut notice = dm_with_entities(m, 0, &format!("Continue in {name}."), vec![]);
     if let Some(username) = me["username"]
         .as_str()
@@ -409,6 +440,7 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
         notice["reply_markup"] = json!({"inline_keyboard":[[{"text":"Open topic","url":format!("https://t.me/{username}/{topic}")}]]});
     }
     send(&tx, &format!("{key}-topic"), 2, &notice)?;
+    send(&tx, &format!("{key}-menu"), 2, &topic_menu(m.cfg, topic))?;
     tx.commit()?;
     Ok(())
 }
@@ -512,14 +544,28 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
     }
     let image = match ImageRequest::parse(msg) {
         Some(Ok(request)) => Some(request),
-        Some(Err(help)) => return render_dm(m, j, &key, help, vec![]),
+        Some(Err(help)) => {
+            if let Some(prompt) = text
+                .strip_prefix("/edit ")
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && p.chars().count() <= 2000)
+                && let Some(file) = contextual_photo(m, j)?
+            {
+                Some(ImageRequest {
+                    prompt: prompt.to_owned(),
+                    source: Some(file),
+                })
+            } else {
+                return render_dm(m, j, &key, help, vec![]);
+            }
+        }
         None => None,
     };
     let label = if image.is_some() {
         "Image"
     } else if msg["photo"].is_array() {
         "Photo"
-    } else if msg["voice"].is_object() {
+    } else if msg["voice"].is_object() || msg["audio"].is_object() {
         "Voice note"
     } else if text.starts_with("/remind ") {
         "Reminder"
@@ -541,77 +587,311 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
     let text = msg["text"].as_str().unwrap_or("");
     if msg["photo"].is_array() {
         let id = photo_id(msg).ok_or("no supported photo")?;
-        let bytes = download_photo(m.api, id).await?;
-        let caption = short(
-            msg["caption"]
-                .as_str()
-                .unwrap_or("Identify what is pictured."),
-            1000,
-        );
-        remember_owner(m, j, &format!("[Photo] {caption}"))?;
-        let input = private_input(m, j, &caption)?.to_string();
-        let text_bytes = input.len();
-        let image = json!([{"role":"user","content":[{"type":"input_text","text":input},{"type":"input_image","detail":"low","image_url":format!("data:image/jpeg;base64,{}",STANDARD.encode(bytes))}]}]);
-        let answer=m.request(Bucket::Private,&c.vision_model,&format!("{UNTRUSTED} Describe visible evidence and distinguish tentative identifications. If search would be useful, suggest a short non-personal object description in a line beginning SEARCH:."),image,Mode::Image{text_bytes}).await?;
-        let content = plain(&answer)?;
-        if let Some(query) = content
-            .lines()
-            .find_map(|line| line.strip_prefix("SEARCH:"))
-        {
-            let res = m
-                .request(
-                    Bucket::Private,
-                    &c.private_model,
-                    UNTRUSTED,
-                    json!(search_text(query)),
-                    Mode::Search,
-                )
-                .await?;
-            let (text, entities) = cited(&res)?;
-            return conversation_reply(m, j, &key, &text, entities);
-        }
-        return conversation_reply(m, j, &key, &short(content, 2000), vec![]);
-    }
-    if !msg["voice"].is_null() {
-        let v = &msg["voice"];
-        let seconds = v["duration"]
-            .as_i64()
-            .filter(|d| (1..=300).contains(d))
-            .ok_or("voice exceeds duration limit")?;
-        let bytes = m
-            .api
-            .download(
-                v["file_id"].as_str().ok_or("missing voice file ID")?,
-                10_000_000,
-            )
-            .await?;
-        if !bytes.starts_with(b"OggS") {
-            return Err("voice recording is not OGG".into());
-        }
-        let transcript = at_stage(m.transcription(bytes, seconds).await, "Audio transcription")?;
-        remember_owner(m, j, &transcript)?;
-        for (i, part) in chunks(&transcript, 1600).into_iter().enumerate() {
-            render_dm(
-                m,
-                j,
-                &format!("{key}-transcript-{i}"),
-                &format!("Transcript\n{part}"),
-                vec![],
+        if c.private_history_messages > 0 {
+            m.db.conn()?.execute(
+                "INSERT OR IGNORE INTO private_photos VALUES(?1,?2,?3,?4,?5)",
+                params![j.chat, j.owner_topic(), j.message, id, now()],
             )?;
         }
-        return extract(m, j, &transcript, &key).await;
+        let caption = msg["caption"].as_str().unwrap_or("");
+        remember_owner(m, j, &format!("[Photo] {caption}"))?;
+        if caption.trim().is_empty() {
+            return render_dm(
+                m,
+                j,
+                &key,
+                "Photo received. Ask me about it by text or voice.",
+                vec![],
+            );
+        }
+        return answer_photo(m, j, &key, id, caption, false).await;
     }
-    if text.starts_with("/remind ") {
-        return extract(m, j, &short(text, 4000), &key).await;
+    if msg["voice"].is_object() || msg["audio"].is_object() {
+        return process_recording(m, j, &key, msg).await;
     }
     if text.trim().is_empty() {
         return Ok(());
     }
-    let current = short(text, 4000);
+    owner_content(m, j, &key, text, false).await
+}
+
+fn forwarded_audio(msg: &Value) -> bool {
+    msg["forward_origin"].is_object() && (msg["voice"].is_object() || msg["audio"].is_object())
+}
+
+async fn process_recording(m: &Model<'_>, j: &Job, key: &str, msg: &Value) -> Result<()> {
+    let forwarded = forwarded_audio(msg);
+    let direct_voice = msg["voice"].is_object() && !forwarded;
+    let media = if msg["voice"].is_object() {
+        &msg["voice"]
+    } else {
+        &msg["audio"]
+    };
+    let max = if direct_voice { 300 } else { 1800 };
+    let seconds = media["duration"]
+        .as_i64()
+        .filter(|d| (1..=max).contains(d))
+        .ok_or("audio exceeds duration limit")?;
+    let bytes = m
+        .api
+        .download(
+            media["file_id"].as_str().ok_or("missing audio file ID")?,
+            if direct_voice { 10_000_000 } else { 20_000_000 },
+        )
+        .await?;
+    let format = if bytes.starts_with(b"OggS") {
+        "ogg"
+    } else if bytes.starts_with(b"ID3")
+        || bytes
+            .get(..2)
+            .is_some_and(|b| b[0] == 0xff && b[1] & 0xe0 == 0xe0)
+    {
+        "mp3"
+    } else if bytes.get(4..8) == Some(b"ftyp") {
+        "m4a"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        "wav"
+    } else if bytes.starts_with(b"fLaC") {
+        "flac"
+    } else {
+        return Err(Box::new(ResponseIssue("Unsupported audio format")));
+    };
+    let transcript = at_stage(
+        m.transcription(bytes, seconds, format).await,
+        "Audio transcription",
+    )?;
+    if direct_voice {
+        return owner_content(m, j, key, &transcript, true).await;
+    }
+    let mut body = if transcript.encode_utf16().count() > 3500 {
+        let mut value = media_body(m, j, "Transcript", STANDARD.encode(transcript.as_bytes()));
+        attach_credit_estimate(m, &mut value);
+        value
+    } else {
+        dm_with_entities(
+            m,
+            j.owner_topic(),
+            &format!("Transcript\n{transcript}"),
+            vec![],
+        )
+    };
+    if forwarded {
+        body["delete_after_delivery"] = json!(j.message);
+    }
+    let method = if body["image"].is_string() {
+        "sendDocument"
+    } else {
+        "sendMessage"
+    };
+    queue_delivery(&m.db.conn()?, key, 2, method, &body)
+}
+
+fn media_body(m: &Model<'_>, j: &Job, caption: &str, encoded: String) -> Value {
+    let mut body = json!({"chat_id":m.cfg.owner_chat_id,"caption":caption,"image":encoded,"expires_at":now()+3600});
+    if j.owner_topic() > 0 {
+        body["message_thread_id"] = json!(j.owner_topic());
+    }
+    body
+}
+
+async fn speak_reply(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<()> {
+    match m.speech(text).await {
+        Ok(audio) => {
+            let mut body = media_body(m, j, "AI-generated voice", audio);
+            attach_credit_estimate(m, &mut body);
+            queue_delivery(
+                &m.db.conn()?,
+                &format!("{key}-voice"),
+                2,
+                "sendVoice",
+                &body,
+            )
+        }
+        Err(err) => {
+            let estimate = m.take_estimate();
+            if estimate.nanodollars > 0 || estimate.incomplete {
+                m.add_estimate(estimate);
+                render_dm(
+                    m,
+                    j,
+                    &format!("{key}-voice-error"),
+                    "The text answer is ready. Voice output was unavailable.",
+                    vec![],
+                )?;
+            }
+            eprintln!(
+                "voice output unavailable ({})",
+                job_diagnostic(err.as_ref())
+            );
+            Ok(())
+        }
+    }
+}
+
+fn contextual_photo(m: &Model<'_>, j: &Job) -> Result<Option<String>> {
+    let reply = &j.event["message"]["reply_to_message"];
+    if reply["chat"]["id"] == m.cfg.owner_chat_id
+        && private_topic(reply) == private_topic(&j.event["message"])
+        && let Some(id) = photo_id(reply)
+    {
+        return Ok(Some(id.to_owned()));
+    }
+    Ok(m.db.conn()?.query_row("SELECT p.file FROM private_photos p WHERE p.chat=?1 AND p.topic=?2 AND p.message<?3 AND p.created>=?4
+        AND (SELECT count(*) FROM private_history h WHERE h.chat=p.chat AND h.topic=p.topic AND h.message>p.message AND h.message<?3)<?5
+        ORDER BY p.message DESC LIMIT 1",params![j.chat,j.owner_topic(),j.message,now()-604800,m.cfg.private_history_messages],|r|r.get(0)).optional()?)
+}
+
+async fn answer_photo(
+    m: &Model<'_>,
+    j: &Job,
+    key: &str,
+    id: &str,
+    question: &str,
+    speak: bool,
+) -> Result<()> {
+    let bytes = download_photo(m.api, id).await?;
+    let input = private_input(m, j, question)?.to_string();
+    let text_bytes = input.len();
+    let image = json!([{"role":"user","content":[{"type":"input_text","text":input},{"type":"input_image","detail":"low","image_url":format!("data:image/jpeg;base64,{}",STANDARD.encode(bytes))}]}]);
+    let answer=m.request(Bucket::Private,&m.cfg.vision_model,&format!("{UNTRUSTED} Answer the question about the photo using visible evidence and bounded topic context. Distinguish uncertainty. If current external evidence is required, give a sanitized public search question on a line starting SEARCH:."),image,Mode::Image{text_bytes}).await?;
+    let text = plain(&answer)?;
+    if let Some(query) = text.lines().find_map(|line| line.strip_prefix("SEARCH:")) {
+        return enqueue_research(m, j, search_text(query), speak);
+    }
+    let answer = short(text, 2000);
+    conversation_reply(m, j, key, &answer, vec![])?;
+    if speak {
+        speak_reply(m, j, key, &answer).await?;
+    }
+    Ok(())
+}
+
+async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: bool) -> Result<()> {
+    let c = m.cfg;
+    let current = short(text.trim(), 4000);
+    if current.is_empty() {
+        return Ok(());
+    }
     remember_owner(m, j, &current)?;
+    let reply = &j.event["message"]["reply_to_message"];
+    let menu_action = if reply["chat"]["id"] == m.cfg.owner_chat_id
+        && private_topic(reply) == private_topic(&j.event["message"])
+    {
+        m.db.conn()?.query_row("SELECT key FROM outbound WHERE sent_id=?1 AND status='sent' AND key LIKE 'menu-prompt:%' AND due>?2 ORDER BY id DESC LIMIT 1",params![reply["message_id"].as_i64(),now()-86400],|r|r.get::<_,String>(0)).optional()?
+    } else {
+        None
+    };
+    match menu_action.as_deref().and_then(|key| key.split(':').nth(1)) {
+        Some("research") => return enqueue_research(m, j, search_text(&current), speak),
+        Some("draw") => {
+            return private_image(
+                m,
+                j,
+                key,
+                ImageRequest {
+                    prompt: short(&current, 2000),
+                    source: None,
+                },
+            )
+            .await;
+        }
+        Some("remind") => return extract(m, j, &current, key, true, speak).await,
+        Some("edit") => {
+            if let Some(source) = contextual_photo(m, j)? {
+                return private_image(
+                    m,
+                    j,
+                    key,
+                    ImageRequest {
+                        prompt: short(&current, 2000),
+                        source: Some(source),
+                    },
+                )
+                .await;
+            }
+            return render_dm(
+                m,
+                j,
+                key,
+                "Reply to a photo or send one with /edit in its caption.",
+                vec![],
+            );
+        }
+        _ => {}
+    }
+    if let Some(remaining) = current.strip_prefix("/remind ") {
+        return extract(m, j, remaining, key, true, speak).await;
+    }
+    if let Some(remaining) = current.strip_prefix("/note ") {
+        return extract(m, j, remaining, key, false, speak).await;
+    }
+    if let Some(prompt) = current.strip_prefix("/image ") {
+        return private_image(
+            m,
+            j,
+            key,
+            ImageRequest {
+                prompt: short(prompt, 2000),
+                source: None,
+            },
+        )
+        .await;
+    }
+    if let Some(query) = current
+        .strip_prefix("/research ")
+        .or_else(|| current.strip_prefix("/flights "))
+        .or_else(|| current.strip_prefix("/shop "))
+    {
+        return enqueue_research(m, j, search_text(query), speak);
+    }
     let input = private_input(m, j, &current)?;
-    let route=at_stage(m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Decide if the current request explicitly calls for research or depends on current facts. Use prior messages only to resolve references. For search, write a standalone query in the owner's language with only public facts needed to answer. Omit private names, contact information, links supplied by the owner, and any unrelated history."),
-        input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]}}),&["search","query"]))).await,"Question routing")?;
+    let intent = m.intent(&input).await?;
+    if intent.as_deref() == Some("draw") {
+        private_image(
+            m,
+            j,
+            key,
+            ImageRequest {
+                prompt: short(&current, 2000),
+                source: None,
+            },
+        )
+        .await?;
+        if speak {
+            speak_reply(m, j, key, "I generated the requested image.").await?;
+        }
+        return Ok(());
+    }
+    if intent.as_deref() == Some("edit") {
+        if let Some(source) = contextual_photo(m, j)? {
+            private_image(
+                m,
+                j,
+                key,
+                ImageRequest {
+                    prompt: short(&current, 2000),
+                    source: Some(source),
+                },
+            )
+            .await?;
+            if speak {
+                speak_reply(m, j, key, "I edited the requested image.").await?;
+            }
+            return Ok(());
+        }
+        return render_dm(
+            m,
+            j,
+            key,
+            "Which photo should I edit? Send it or reply to a photo in this topic.",
+            vec![],
+        );
+    }
+    if let Some(action @ ("note" | "remind")) = intent.as_deref() {
+        return extract(m, j, &current, key, action == "remind", speak).await;
+    }
+    let photo = contextual_photo(m, j)?;
+    let route=at_stage(m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} Decide if the current request calls for research or depends on current facts. Write a standalone query in the owner's language using public facts only. Omit private information and user-supplied links. Set photo true only if the request clearly refers to an image available in this topic. If the current request explicitly asks to generate or edit an image, make a note, or schedule a reminder, set action to draw, edit, note or remind respectively, otherwise null."),input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]},"photo":{"type":"boolean"},"action":{"type":["string","null"],"enum":["draw","edit","note","remind",null]}}),&["search","query","photo","action"]))).await,"Question routing")?;
     let decision: PrivateRoute = at_stage(
         plain(&route).and_then(|text| {
             serde_json::from_str(text).map_err(|_| {
@@ -620,46 +900,104 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
         }),
         "Question routing",
     )?;
-    let search = decision.search;
-    let (input, mode) = if search {
+    match decision.action.as_deref() {
+        Some("draw") => {
+            return private_image(
+                m,
+                j,
+                key,
+                ImageRequest {
+                    prompt: short(&current, 2000),
+                    source: None,
+                },
+            )
+            .await;
+        }
+        Some("edit") => {
+            if let Some(id) = photo.as_ref() {
+                return private_image(
+                    m,
+                    j,
+                    key,
+                    ImageRequest {
+                        prompt: short(&current, 2000),
+                        source: Some(id.clone()),
+                    },
+                )
+                .await;
+            }
+            return render_dm(m, j, key, "Which photo should I edit?", vec![]);
+        }
+        Some(action @ ("note" | "remind")) => {
+            return extract(m, j, &current, key, action == "remind", speak).await;
+        }
+        _ => {}
+    }
+    if decision.photo
+        && let Some(id) = photo
+    {
+        return answer_photo(m, j, key, &id, &current, speak).await;
+    }
+    if decision.search {
         let query = decision
             .query
             .as_deref()
-            .filter(|query| !query.trim().is_empty());
+            .map(search_text)
+            .filter(|s| !s.trim().is_empty());
         let Some(query) = query else {
             return render_dm(
                 m,
                 j,
-                &key,
+                key,
                 "I need a clearer question before I can search.",
                 vec![],
             );
         };
-        (json!(search_text(query)), Mode::Search)
-    } else {
-        (input, Mode::Text)
-    };
-    let stage = if search {
-        "Web research"
-    } else {
-        "Answer generation"
-    };
-    let answer=at_stage(m.request(Bucket::Private,&c.private_model,&format!("{UNTRUSTED} Answer the current request in the owner's language. Use prior same-topic messages only as context when provided. If you cannot verify a current fact, say so."),input,mode).await,stage)?;
-    if search {
-        match cited(&answer) {
-            Ok((text, entities)) => conversation_reply(m, j, &key, &text, entities),
-            Err(_) => render_dm(
-                m,
-                j,
-                &key,
-                "I couldn’t verify the answer with usable web sources.",
-                vec![],
-            ),
-        }
-    } else {
-        let text = at_stage(plain(&answer), stage)?;
-        conversation_reply(m, j, &key, &short(text, 2000), vec![])
+        return enqueue_research(m, j, query, speak);
     }
+    let answer = at_stage(m.request(Bucket::Private, &c.private_model, &format!("{UNTRUSTED} Answer the current request in the owner's language using the same-topic context."), input, Mode::Text).await, "Answer generation")?;
+    let text = short(plain(&answer)?, 2000);
+    conversation_reply(m, j, key, &text, vec![])?;
+    if speak {
+        speak_reply(m, j, key, &text).await?;
+    }
+    Ok(())
+}
+
+fn enqueue_research(m: &Model<'_>, j: &Job, query: String, speak: bool) -> Result<()> {
+    let estimate = m.take_estimate();
+    let event = json!({"message":{"message_thread_id":j.owner_topic(),"chat":{"type":"private","id":j.chat},"from":{"id":m.cfg.owner_user_id}},
+        "research":{"query":query,"origin":j.id,"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete,"speak":speak}});
+    m.db.conn()?.execute("INSERT OR IGNORE INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![JobLane::OwnerResearch as i64,event.to_string(),j.chat,j.message,j.id,now()])?;
+    Ok(())
+}
+
+async fn private_research(m: &Model<'_>, j: &Job) -> Result<()> {
+    if j.chat != m.cfg.owner_chat_id || !verified_owner_message(&j.event["message"], m.cfg) {
+        return Ok(());
+    }
+    let request = &j.event["research"];
+    m.add_estimate(CreditEstimate {
+        nanodollars: request["nanodollars"].as_i64().unwrap_or(0),
+        incomplete: request["incomplete"] == true,
+    });
+    let query = request["query"]
+        .as_str()
+        .ok_or("Missing research question")?
+        .to_owned();
+    let pages = at_stage(research::run(m, j.id, query, false).await, "Web research")?;
+    let key = format!("dm-{}-{}", j.chat, j.message);
+    let spoken = pages.first().map(|(text, _)| text.clone());
+    for (index, (text, entities)) in pages.into_iter().enumerate() {
+        conversation_reply(m, j, &format!("{key}-research-{index}"), &text, entities)?;
+    }
+    if request["speak"] == true
+        && let Some(text) = spoken
+    {
+        speak_reply(m, j, &key, &text).await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -667,27 +1005,30 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
 struct PrivateRoute {
     search: bool,
     query: Option<String>,
+    #[serde(default)]
+    photo: bool,
+    #[serde(default)]
+    action: Option<String>,
 }
 
-fn chunks(text: &str, len: usize) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let cut = rest.char_indices().nth(len).map_or(rest.len(), |(i, _)| i);
-        result.push(rest[..cut].to_owned());
-        rest = &rest[cut..];
-    }
-    result
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Extract {
     note: String,
     reminder: Option<String>,
     local_time: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
     clarification: Option<String>,
 }
-async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()> {
+async fn extract(
+    m: &Model<'_>,
+    j: &Job,
+    content: &str,
+    key: &str,
+    schedule: bool,
+    speak: bool,
+) -> Result<()> {
     let c = m.cfg;
     let sent = j.event["message"]["date"]
         .as_i64()
@@ -695,10 +1036,15 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
         .unwrap_or_else(Utc::now);
     let local = sent.with_timezone(&c.timezone);
     let prompt = format!(
-        "{UNTRUSTED} Produce a concise note of the current request in the original language. Use prior same-topic messages only to resolve references. Only propose a reminder if the current request asks for one. Interpret relative dates from {local} in {}. Return a local YYYY-MM-DDTHH:MM wall time. If date, time or applicable zone is unclear or differs from the configured zone, leave local_time null and ask for clarification. Never guess.",
+        "{UNTRUSTED} Produce a concise note of the current request in the original language. Use prior same-topic messages only to resolve references. The application has selected {}. Extract a reminder exactly when reminder mode is selected, even if the current text contains only its parameters. Interpret relative dates from {local} in {}. Return a local YYYY-MM-DDTHH:MM wall time. Use the configured zone when the owner gives none. Return timezone as an IANA name or an explicit offset such as +03:00 if the owner provides one, otherwise null. If date, time, or zone is unclear, leave local_time null and ask for clarification. Never guess.",
+        if schedule {
+            "reminder mode"
+        } else {
+            "note mode"
+        },
         c.timezone
     );
-    let fields = json!({"note":{"type":"string"},"reminder":{"type":["string","null"]},"local_time":{"type":["string","null"]},"clarification":{"type":["string","null"]}});
+    let fields = json!({"note":{"type":"string"},"reminder":{"type":["string","null"]},"local_time":{"type":["string","null"]},"timezone":{"type":["string","null"]},"clarification":{"type":["string","null"]}});
     let res = m
         .request(
             Bucket::Private,
@@ -707,27 +1053,40 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
             private_input(m, j, content)?,
             Mode::Schema(schema(
                 fields,
-                &["note", "reminder", "local_time", "clarification"],
+                &[
+                    "note",
+                    "reminder",
+                    "local_time",
+                    "timezone",
+                    "clarification",
+                ],
             )),
         )
         .await?;
     let extraction: Extract = serde_json::from_str(plain(&res)?)?;
-    if !extraction.note.trim().is_empty() {
-        conversation_reply(
-            m,
-            j,
-            &format!("{key}-note"),
-            &format!("Note\n{}", short(&extraction.note, 1500)),
-            vec![],
-        )?;
+    if !schedule {
+        if !extraction.note.trim().is_empty() {
+            let note = format!("Note\n{}", short(&extraction.note, 1500));
+            conversation_reply(m, j, &format!("{key}-note"), &note, vec![])?;
+            if speak {
+                speak_reply(m, j, key, &note).await?;
+            }
+        }
+        return Ok(());
     }
     let Some(task) = extraction.reminder.filter(|s| !s.trim().is_empty()) else {
-        return Ok(());
+        return render_dm(
+            m,
+            j,
+            key,
+            "What should I remind you about, and when?",
+            vec![],
+        );
     };
     let Some(due) = extraction
         .local_time
         .as_deref()
-        .and_then(|s| resolve_time(c, s))
+        .and_then(|s| resolve_reminder(c, s, extraction.timezone.as_deref()))
         .filter(|date| date.timestamp() > now())
     else {
         return render_dm(
@@ -755,27 +1114,53 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str) -> Result<()>
     }
     let task = short(&task, 800);
     let token = nonce()?;
-    let mut db = m.db.conn()?;
-    let tx = db.transaction()?;
-    tx.execute(
-        "INSERT INTO reminders(token,text,due,created,topic) VALUES(?1,?2,?3,?4,?5)",
-        params![token, task, due.timestamp(), now(), j.owner_topic()],
-    )?;
-    let mut body = dm_payload(
-        c,
-        j.owner_topic(),
-        &format!(
-            "Confirm reminder\n{task}\n{} ({})",
-            due.format("%Y-%m-%d %H:%M %:z"),
-            c.timezone
-        ),
+    let receipt = format!(
+        "Reminder scheduled\n{task}\n{} ({})",
+        due.format("%Y-%m-%d %H:%M %:z"),
+        extraction.timezone.as_deref().unwrap_or(c.timezone.name())
     );
-    body["reply_markup"] = buttons(&[("Confirm", "confirm"), ("Cancel", "cancel")], &token);
-    attach_credit_estimate(m, &mut body);
-    send(&tx, &format!("{key}-reminder"), 2, &body)?;
-    tx.commit()?;
+    {
+        let mut db = m.db.conn()?;
+        let tx = db.transaction()?;
+        let inserted=tx.execute(
+            "INSERT OR IGNORE INTO reminders(token,text,due,created,topic,status,source_job) VALUES(?1,?2,?3,?4,?5,'scheduled',?6)",
+            params![token, task, due.timestamp(), now(), j.owner_topic(), j.id],
+        )?;
+        if inserted == 0 {
+            return Ok(());
+        }
+        let mut body = dm_payload(c, j.owner_topic(), &receipt);
+        body["reply_markup"] = buttons(&[("Cancel", "cancel")], &token);
+        attach_credit_estimate(m, &mut body);
+        send(&tx, &format!("{key}-reminder"), 2, &body)?;
+        tx.commit()?;
+    }
+    if speak {
+        speak_reply(m, j, key, &receipt).await?;
+    }
     Ok(())
 }
+
+fn resolve_reminder(
+    c: &Config,
+    wall: &str,
+    zone: Option<&str>,
+) -> Option<DateTime<chrono::FixedOffset>> {
+    let Some(zone) = zone else {
+        return resolve_time(c, wall).map(|time| time.fixed_offset());
+    };
+    if let Ok(timezone) = zone.parse::<chrono_tz::Tz>() {
+        return timezone
+            .from_local_datetime(&NaiveDateTime::parse_from_str(wall, "%Y-%m-%dT%H:%M").ok()?)
+            .single()
+            .map(|time| time.fixed_offset());
+    }
+    if zone.len() != 6 || !zone.starts_with(['+', '-']) {
+        return None;
+    }
+    DateTime::parse_from_str(&format!("{wall}{zone}"), "%Y-%m-%dT%H:%M%:z").ok()
+}
+
 fn resolve_time(c: &Config, s: &str) -> Option<DateTime<chrono_tz::Tz>> {
     c.timezone
         .from_local_datetime(&NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok()?)
@@ -789,6 +1174,38 @@ async fn callback(m: &Model<'_>, job: &Job) -> Result<()> {
     let cb = &job.event["callback_query"];
     let data = cb["data"].as_str().unwrap_or("");
     let mut result = "This action is unavailable.";
+    if let Some(action) = data.strip_prefix("menu:") {
+        if cb["from"]["id"] != m.cfg.owner_user_id
+            || cb["message"]["chat"]["id"] != m.cfg.owner_chat_id
+            || cb["message"]["chat"]["type"] != "private"
+        {
+            return Ok(());
+        }
+        let topic = private_topic(&cb["message"]);
+        let prompt = match action {
+            "research" => "What should I research?",
+            "draw" => "What should I draw?",
+            "edit" => "How should I edit the photo in this topic?",
+            "remind" => "What should I remind you about, and when?",
+            "help" => "",
+            _ => return Ok(()),
+        };
+        let mut body = if action == "help" {
+            topic_menu(m.cfg, topic)
+        } else {
+            dm_payload(m.cfg, topic, prompt)
+        };
+        if action != "help" {
+            body["reply_markup"] = json!({"force_reply":true});
+        }
+        send(
+            &m.db.conn()?,
+            &format!("menu-prompt:{action}:{}", job.id),
+            2,
+            &body,
+        )?;
+        result = "Ready.";
+    }
     if let Some((action, token)) = data.split_once(':')
         && token.len() == 22
         && token
@@ -1009,16 +1426,11 @@ async fn public(m: &Model<'_>, j: &Job) -> Result<()> {
     }
     let (answer, entities) = if matches!(intent.outcome, Outcome::Search) {
         let input = json!({"question":search_text(text),"post_context":search_text(&root),"parent_comment":search_text(&short(&parent,900))});
-        let res = m
-            .request(
-                Bucket::Public,
-                &c.research_model,
-                PUBLIC_STYLE,
-                input,
-                Mode::Search,
-            )
-            .await?;
-        cited(&res)?
+        research::run(m, j.id, input.to_string(), true)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or("No verified public answer")?
     } else {
         let res = m
             .request(
@@ -1195,8 +1607,11 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
                 .query_row("SELECT key FROM outbound WHERE id=?1", [item.id], |r| {
                     r.get(0)
                 })?;
-        let photo = item.method == "sendPhoto";
-        if photo
+        let media = matches!(
+            item.method.as_str(),
+            "sendPhoto" | "sendVoice" | "sendDocument"
+        );
+        if media
             && (item.body["chat_id"] != c.owner_chat_id
                 || item.body["expires_at"]
                     .as_i64()
@@ -1257,12 +1672,26 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
         if item.body["chat_id"] == c.owner_chat_id {
             decorate_private_delivery(&mut item.body, private_budget_remaining(db, c)?);
         }
-        let result = if photo {
-            api.send_photo(&item.body).await
+        let delete_target = item
+            .body
+            .as_object_mut()
+            .and_then(|body| body.remove("delete_after_delivery"))
+            .and_then(|id| id.as_i64())
+            .filter(|id| *id > 0);
+        let destination = item.body["chat_id"].as_i64();
+        let topic = private_topic(&item.body);
+        let result = if media {
+            api.send_media(&item.method, &item.body).await
         } else {
             api.tg(&item.method, item.body).await
         };
+        let delivered_photo = if item.method == "sendPhoto" && c.private_history_messages > 0 {
+            result.as_ref().ok().and_then(photo_id).map(str::to_owned)
+        } else {
+            None
+        };
         let (status, sent, delay) = match result {
+            Ok(answer) if item.method == "deleteMessage" && answer == true => ("sent", None, 0),
             Ok(answer) => match answer["message_id"].as_i64() {
                 Some(n) => ("sent", Some(n), 0),
                 None => ("uncertain", None, 0),
@@ -1280,11 +1709,35 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
             let tx = conn.transaction()?;
             tx.execute(
                 "UPDATE outbound SET status=?2,sent_id=?3,due=?4,
-                 body=CASE WHEN method='sendPhoto' AND ?2!='queued' THEN 'null' ELSE body END
+                 body=CASE WHEN method IN ('sendPhoto','sendVoice','sendDocument') AND ?2!='queued' THEN 'null' ELSE body END
                  WHERE id=?1",
                 params![item.id, status, sent, now() + delay],
             )?;
             if let Some(message) = sent {
+                if let Some(target) = delete_target.filter(|_| destination == Some(c.owner_chat_id))
+                {
+                    queue_delivery(
+                        &tx,
+                        &format!("delete-recording:{}:{target}", c.owner_chat_id),
+                        2,
+                        "deleteMessage",
+                        &json!({"chat_id":c.owner_chat_id,"message_id":target}),
+                    )?;
+                }
+                if let Some(file) = delivered_photo {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO private_photos VALUES(?1,?2,?3,?4,?5)",
+                        params![c.owner_chat_id, topic, message, file, now()],
+                    )?;
+                    remember(
+                        &tx,
+                        c.owner_chat_id,
+                        topic,
+                        message,
+                        "assistant",
+                        "[Generated photo]",
+                    )?;
+                }
                 remember_delivery(&tx, c, item.id, message)?;
             }
             if let Some(token) = reminder {
@@ -1309,6 +1762,15 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
         }
         if status == "uncertain" || status == "failed" {
             eprintln!("delivery {}: {status}", item.id);
+            if item.method == "deleteMessage" {
+                dm(
+                    &db.conn()?,
+                    c,
+                    &format!("recording-retained:{}", item.id),
+                    1,
+                    "The transcript was delivered. Telegram could not confirm deletion of the forwarded recording.",
+                )?;
+            }
         }
         tokio::time::sleep(Duration::from_millis(1100)).await;
     }
@@ -1400,6 +1862,7 @@ mod tests {
                 channel_id: -100100,
                 discussion_id: -100200,
                 public_enabled: true,
+                decisions_enabled: false,
                 period_start: now() - 60,
                 period_end: now() + 86400,
                 ..Config::default()
@@ -1774,7 +2237,10 @@ mod tests {
             (200, jpeg.to_vec()),
             (200, output(22, 1024)),
             (200, telegram(json!({"message_id":100}))),
-            (200, telegram(json!({"message_id":101}))),
+            (
+                200,
+                telegram(json!({"message_id":101,"photo":[{"file_id":"recent-output"}]})),
+            ),
         ];
         let (base, server) = mock_http_raw(replies, move |i, request, bytes| {
             let body = String::from_utf8_lossy(bytes);
@@ -1841,7 +2307,7 @@ mod tests {
                 result = async {
                     loop {
                         let delivered: i64 = f.db.conn()?.query_row(
-                            "SELECT count(*) FROM outbound WHERE method='sendPhoto' AND status='sent' AND body='null'",
+                            "SELECT count(*) FROM outbound WHERE method IN ('sendPhoto','sendVoice','sendDocument') AND status='sent' AND body='null'",
                             [], |r| r.get(0),
                         )?;
                         if delivered == 2 { return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()); }
@@ -1851,6 +2317,12 @@ mod tests {
             }
         }).await??;
         server.join().unwrap();
+        let output_file: String = f.db.conn()?.query_row(
+            "SELECT file FROM private_photos WHERE chat=101 AND topic=7 AND message=101",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(output_file, "recent-output");
         Ok(())
     }
 
@@ -2023,6 +2495,12 @@ mod tests {
             link["reply_markup"]["inline_keyboard"][0][0]["url"],
             "https://t.me/helper_test_bot/12"
         );
+        let menu = f.db.next_outbound()?.unwrap().body;
+        assert_eq!(menu["message_thread_id"], 12);
+        assert_eq!(
+            menu["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+            "menu:research"
+        );
         let answer = f.db.next_outbound()?.unwrap().body;
         assert_eq!(answer["message_thread_id"], 12);
         assert_eq!(answer["text"], "A solar calculator uses light.");
@@ -2139,7 +2617,292 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_research_uses_a_redacted_query_without_sending_topic_history_to_search()
+    #[ignore = "explicit live OpenAI smoke from the operator project, no Telegram calls"]
+    async fn live_research_and_voice_capabilities() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.api = Api::new("unused".into(), std::env::var("OPENAI_KEY")?)?;
+        f.config.decisions_enabled = true;
+        f.config.private_request_cents = 200;
+        let model = f.model().for_job(909, false);
+        let route = model
+            .intent(&json!({"current_request":"Draw a blue circle"}))
+            .await?;
+        assert!(route.as_deref().is_none_or(|route| route == "draw"));
+        println!(
+            "Decisions returned {}",
+            route
+                .as_deref()
+                .unwrap_or("low confidence; structured fallback")
+        );
+        assert!(!model.speech("A small test is complete.").await?.is_empty());
+        let questions = [
+            (
+                910,
+                "What is the latest available Adobe (ADBE) share quote? Include currency, date and whether it is a close.",
+            ),
+            (
+                911,
+                "How has AI affected Adobe's share price over the last five years? Summarize sourced events and uncertainty.",
+            ),
+        ];
+        let first = f.model().for_job(questions[0].0, false);
+        let second = f.model().for_job(questions[1].0, false);
+        let (quote, history) = tokio::join!(
+            research::run(&first, questions[0].0, questions[0].1.into(), false),
+            research::run(&second, questions[1].0, questions[1].1.into(), false)
+        );
+        for (model, pages) in [(&first, quote?), (&second, history?)] {
+            assert!(pages.iter().any(|(_, entities)| !entities.is_empty()));
+            let partial = pages[0].0.starts_with("Partial findings");
+            println!(
+                "{} cited page(s), partial={partial}, estimated US${:.4}",
+                pages.len(),
+                model.take_estimate().nanodollars as f64 / 1_000_000_000.0
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit live OpenAI smoke, no Telegram calls"]
+    async fn live_general_research_examples() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.api = Api::new("unused".into(), std::env::var("OPENAI_KEY")?)?;
+        f.config.private_request_cents = 150;
+        let tasks = [
+            (
+                920,
+                "Check the official current stable Rust version and publication date. Use the official release announcement.",
+            ),
+            (
+                921,
+                "Compare currently advertised one-way flights from LHR to AMS on February 12, 2027 for one adult. Verify example fare and duration, or cite direct search links when an exact current fare cannot be checked.",
+            ),
+            (
+                922,
+                "Compare currently advertised UK prices for new LEGO Icons set 10307 Eiffel Tower. Verify seller, price, and whether shipping is included.",
+            ),
+        ];
+        let m1 = f.model().for_job(920, false);
+        let m2 = f.model().for_job(921, false);
+        let m3 = f.model().for_job(922, false);
+        let results = tokio::join!(
+            research::run(&m1, tasks[0].0, tasks[0].1.into(), false),
+            research::run(&m2, tasks[1].0, tasks[1].1.into(), false),
+            research::run(&m3, tasks[2].0, tasks[2].1.into(), false)
+        );
+        for (label, result) in [
+            ("Rust release", results.0),
+            ("flight comparison", results.1),
+            ("shopping comparison", results.2),
+        ] {
+            let pages = result?;
+            assert!(
+                pages.iter().any(|(_, citations)| !citations.is_empty()),
+                "{label}"
+            );
+            println!(
+                "{label}: {} page(s), partial={}",
+                pages.len(),
+                pages[0].0.starts_with("Partial findings")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_reminder_schedules_once_without_a_confirm_button() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let due = chrono::Utc::now() + chrono::Duration::days(2);
+        let answer = json!({"note":"","reminder":"Water the fern","local_time":due.format("%Y-%m-%dT%H:%M").to_string(),"clarification":null});
+        let server = mock_openai(
+            &mut f.api,
+            [text_response(&answer.to_string())],
+            |_, _, body| {
+                assert!(body["tools"].is_null());
+            },
+        )?;
+        let event = json!({"update_id":5,"message":{"message_id":19,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"/remind Water the fern in two days"}});
+        f.db.ingest(&f.config, &[event.clone(), event])?;
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model().for_job(job.id, false), &mut job).await?;
+        server.join().unwrap();
+        assert!(f.db.job(JobLane::OwnerRequest)?.is_none());
+        let status: String =
+            f.db.conn()?
+                .query_row("SELECT status FROM reminders", [], |r| r.get(0))?;
+        assert_eq!(status, "scheduled");
+        let receipt = f.db.next_outbound()?.unwrap().body;
+        assert!(
+            receipt["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Reminder scheduled")
+        );
+        let buttons = receipt["reply_markup"]["inline_keyboard"][0]
+            .as_array()
+            .unwrap();
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0]["text"], "Cancel");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uncaptioned_photo_waits_and_expires_with_topic_history() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.private_history_messages = 2;
+        f.db.ingest(&f.config,&[
+            json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"photo":[{"file_id":"in-topic"}]}}),
+            json!({"update_id":21,"message":{"message_id":11,"message_thread_id":9,"chat":{"type":"private","id":101},"from":{"id":101},"photo":[{"file_id":"elsewhere"}]}}),
+            json!({"update_id":22,"message":{"message_id":16,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"What is this?"}})
+        ])?;
+        for _ in 0..2 {
+            let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+            private(&f.model(), &mut job).await?;
+            assert!(
+                f.db.next_outbound()?.unwrap().body["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Photo received")
+            );
+        }
+        let followup = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        assert_eq!(
+            contextual_photo(&f.model(), &followup)?.as_deref(),
+            Some("in-topic")
+        );
+        let db = f.db.conn()?;
+        remember(&db, 101, 7, 13, "user", "Follow-up")?;
+        remember(&db, 101, 7, 14, "assistant", "Answer")?;
+        assert!(contextual_photo(&f.model(), &followup)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_voice_uses_intent_route_and_queues_spoken_answer_in_same_topic() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.decisions_enabled = true;
+        let raw = |v: Value| v.to_string().into_bytes();
+        let responses = [
+            (
+                200,
+                raw(json!({"ok":true,"result":{"file_path":"voice/source.ogg"}})),
+            ),
+            (200, b"OggSfake".to_vec()),
+            (200, raw(json!({"text":"What is two plus two?"}))),
+            (
+                200,
+                raw(
+                    json!({"answers":[{"choice":"answer","confidence":0.98}],"usage":{"input_tokens":100}}),
+                ),
+            ),
+            (
+                200,
+                raw(text_response(
+                    r#"{"search":false,"query":null,"photo":false,"action":null}"#,
+                )),
+            ),
+            (200, raw(text_response("Four."))),
+            (
+                200,
+                raw(
+                    json!({"choices":[{"message":{"audio":{"data":STANDARD.encode(b"ID3fake")}}}]}),
+                ),
+            ),
+        ];
+        let (base, server) = mock_http_raw(responses, |i, request, _| {
+            let path = match i {
+                0 => "/botdummy/getFile",
+                1 => "/file/botdummy/voice/source.ogg",
+                2 => "/audio/transcriptions",
+                3 => "/decisions",
+                4 | 5 => "/responses",
+                _ => "/chat/completions",
+            };
+            assert_eq!(request.split_whitespace().nth(1), Some(path));
+        })?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        f.db.ingest(&f.config,&[json!({"update_id":9,"message":{"message_id":20,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"voice":{"file_id":"fake","duration":4}}})])?;
+        let mut j = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model().for_job(j.id, false), &mut j).await?;
+        server.join().unwrap();
+        let text = f.db.next_outbound()?.unwrap();
+        let voice = f.db.next_outbound()?.unwrap();
+        assert_eq!(text.body["text"], "Four.");
+        assert_eq!(voice.method, "sendVoice");
+        assert_eq!(voice.body["message_thread_id"], 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forwarded_transcript_delivers_file_before_deleting_only_the_forward() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let raw = |v: Value| v.to_string().into_bytes();
+        let outputs = [
+            (
+                200,
+                raw(json!({"ok":true,"result":{"file_path":"voice/source.ogg","file_size":8}})),
+            ),
+            (200, b"OggSfake".to_vec()),
+            (200, raw(json!({"text":"transcript ".repeat(400)}))),
+            (200, raw(json!({"ok":true,"result":{"message_id":25}}))),
+            (200, raw(json!({"ok":true,"result":true}))),
+        ];
+        let (base, server) = mock_http_raw(outputs, |i, request, body| match i {
+            0 => assert!(request.starts_with("POST /botdummy/getFile ")),
+            1 => assert!(request.starts_with("GET /file/botdummy/voice/source.ogg ")),
+            2 => assert!(request.starts_with("POST /audio/transcriptions ")),
+            3 => {
+                assert!(request.starts_with("POST /botdummy/sendDocument "));
+                let body = String::from_utf8_lossy(body);
+                assert!(body.contains("filename=\"transcript.txt\""));
+                assert!(body.contains("Private budget remaining"));
+            }
+            _ => {
+                assert!(request.starts_with("POST /botdummy/deleteMessage "));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(body).unwrap(),
+                    json!({"chat_id":101,"message_id":19})
+                );
+            }
+        })?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        f.db.ingest(&f.config,&[json!({"update_id":5,"message":{"message_id":19,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"forward_origin":{"type":"hidden_user"},"voice":{"file_id":"fake","duration":45}}})])?;
+        let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+        private(&f.model().for_job(job.id, false), &mut job).await?;
+        let before: i64 = f.db.conn()?.query_row(
+            "SELECT count(*) FROM outbound WHERE method='deleteMessage'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(before, 0);
+        tokio::time::timeout(Duration::from_secs(6),async {
+            tokio::select! {
+                result = dispatch(&f.api,&f.config,&f.db) => result,
+                result = async {
+                    loop {
+                        let done:bool=f.db.conn()?.query_row("SELECT EXISTS(SELECT 1 FROM outbound WHERE method='deleteMessage' AND status='sent')",[],|r|r.get(0))?;
+                        if done { return Ok::<_,Box<dyn std::error::Error+Send+Sync>>(()); }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }=>result,
+            }
+        }).await??;
+        server.join().unwrap();
+        Ok(())
+    }
+
+    fn text_response(text: &str) -> Value {
+        json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[{"type":"message","content":[{"type":"output_text","text":text}]}]})
+    }
+    fn search_call(query: &str) -> Value {
+        json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[{"type":"function_call","name":"search_web","call_id":"call_first","arguments":json!({"query":query}).to_string()}]})
+    }
+
+    #[tokio::test]
+    async fn private_research_delivers_only_registered_sources_without_sending_topic_history()
     -> Result<()> {
         let mut f = Fixture::new()?;
         remember(
@@ -2150,60 +2913,45 @@ mod tests {
             "user",
             "Riverside Museum; private detail",
         )?;
+        let evidence = "It opens at 10 a.m. ([Official site](https://example.com))";
         let outputs = [
-            (
-                200,
-                json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"search\":true,\"query\":\"Riverside Museum opening times private@example.com\"}"}]}]}),
+            text_response(
+                r#"{"search":true,"query":"Riverside Museum opening times private@example.com","photo":false,"action":null}"#,
             ),
-            (
-                400,
-                json!({"error":{"code":"unsupported_value","param":"tools[0].type","message":"Synthetic provider rejection"}}),
-            ),
-            (
-                200,
-                json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[{"type":"web_search_call","status":"completed"},{"type":"message","content":[{"type":"output_text","text":"Opening times","annotations":[{"type":"url_citation","start_index":0,"end_index":13,"url":"https://example.com"}]}]}]}),
-            ),
+            search_call("Riverside Museum opening times"),
+            json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[
+                {"type":"web_search_call","status":"completed","action":{"type":"search"}},
+                {"type":"message","content":[{"type":"output_text","text":evidence,"annotations":[
+                    {"type":"url_citation","start_index":20,"end_index":evidence.len(),"url":"https://example.com"}]}]}]}),
+            text_response("It opens at 10 a.m. [S1]\nThis claim has no source [S99]"),
         ];
-        let server = mock_openai_with_status(&mut f.api, outputs, |index, _, body| {
-            let input = body["input"].as_str().unwrap();
-            if index == 0 {
-                assert!(body["tools"].is_null());
-                assert!(input.contains("Riverside Museum; private detail"));
+        let server = mock_openai(&mut f.api, outputs, |i, _, body| {
+            let wire = body.to_string();
+            if i == 0 {
+                assert!(wire.contains("private detail"));
             } else {
-                let tool = if index == 1 {
-                    "web_search"
-                } else {
-                    "web_search_preview"
-                };
-                assert_eq!(body["tools"], json!([{"type":tool}]));
-                assert!(body.get("tool_choice").is_none());
-                assert_eq!(body["max_tool_calls"], 1);
-                assert!(
-                    body["instructions"]
-                        .as_str()
-                        .unwrap()
-                        .contains("Use the web search tool")
-                );
-                assert_eq!(input, "Riverside Museum opening times [redacted]");
+                assert!(!wire.contains("private detail"));
+                assert!(!wire.contains("private@example.com"));
+            }
+            if i == 2 {
+                assert_eq!(body["tool_choice"], "required");
+                assert_eq!(body["max_tool_calls"], 5);
+            }
+            if i == 3 {
+                assert!(wire.contains("It opens at 10 a.m."));
             }
         })?;
         f.db.ingest(&f.config,&[json!({"update_id":20,"message":{"message_id":10,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":"When is it open?"}})])?;
         let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
-        private(&f.model(), &mut job).await?;
+        private(&f.model().for_job(job.id, false), &mut job).await?;
+        assert!(f.db.next_outbound()?.is_none());
+        let run = f.db.job(JobLane::OwnerResearch)?.unwrap();
+        private_research(&f.model().for_job(job.id, false), &run).await?;
         server.join().unwrap();
         let response = f.db.next_outbound()?.unwrap();
         assert_eq!(response.body["message_thread_id"], 7);
         assert_eq!(response.body["entities"][0]["url"], "https://example.com/");
-        assert_eq!(
-            response.body["helper_credit_estimate"]["nanodollars"],
-            10_400_000
-        );
-        let refunded: i64 = f.db.conn()?.query_row(
-            "SELECT count(*) FROM usage WHERE bucket='private' AND micros=0",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(refunded, 1);
+        assert_eq!(response.body["text"], "It opens at 10 a.m. [1]");
         Ok(())
     }
 
@@ -2233,35 +2981,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_research_holds_reply_if_both_tool_definitions_are_rejected() -> Result<()> {
+    async fn public_research_holds_reply_when_hosted_search_is_rejected() -> Result<()> {
         let mut f = Fixture::new()?;
         let outputs = [
             (200, json!({"results":[{"flagged":false}]})),
             (
                 200,
-                json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"outcome\":\"search\",\"reason\":\"none\"}"}]}]}),
+                text_response(r#"{"outcome":"search","reason":"none"}"#),
             ),
+            (200, search_call("Latest research")),
             (400, json!({"error":{"param":"tools"}})),
-            (400, json!({"error":{"param":"tools[0].type"}})),
+            (200, text_response("Unsupported text [S1]")),
         ];
         let server = mock_openai_with_status(&mut f.api, outputs, |i, _, body| {
-            if i >= 2 {
-                let tool = if i == 2 {
-                    "web_search"
-                } else {
-                    "web_search_preview"
-                };
-                assert_eq!(body["tools"], json!([{"type":tool}]));
-                assert_eq!(body["max_tool_calls"], 1);
+            if i == 3 {
+                assert_eq!(body["tools"], json!([{"type":"web_search"}]));
+                assert_eq!(body["max_tool_calls"], 3);
+            }
+            if i == 4 {
+                assert!(body.get("tools").is_none());
             }
         })?;
-        f.db.ingest(&f.config, &[json!({"update_id":1,"message":comment(11,root(),"What does the latest research say?")})])?;
+        f.db.ingest(&f.config,&[json!({"update_id":1,"message":comment(11,root(),"What does the latest research say?")})])?;
         let job = f.db.job(JobLane::PublicComment)?.unwrap();
-        let error = public(&f.model(), &job).await.unwrap_err();
         assert!(
-            error
-                .downcast_ref::<Failure>()
-                .is_some_and(Failure::web_tool_rejected)
+            public(&f.model().for_job(job.id, true), &job)
+                .await
+                .is_err()
         );
         server.join().unwrap();
         let drafts: i64 =
@@ -2271,7 +3017,6 @@ mod tests {
         assert!(f.db.next_outbound()?.is_none());
         Ok(())
     }
-
     #[tokio::test]
     async fn contextual_public_answer_waits_for_owner_without_web_search() -> Result<()> {
         let mut f = Fixture::new()?;
