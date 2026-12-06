@@ -7,7 +7,7 @@
 | Owner's private assistant | Research questions, identify or describe what is pictured in a photo, and turn voice messages into transcripts and text notes. Use live search and clickable citations when current evidence is needed. Send all answers and reminders in the owner’s bot DM. Skip the public moderation workflow. |
 | Private reminders | Schedule clear future reminders from text or voice. Send a receipt with the action, date, time, zone, and Cancel button. Ask for missing or ambiguous details. |
 | Public linked discussion | Watch new comments on a configured public channel. Help make commenting worthwhile with concise answers that fit the channel’s informal tone. A bot mention is optional. Classify intent before doing paid research. |
-| Public answers | Draft a short explanation or a gist of a complex question. Cite sources for researched facts and use Russian or English to match the comment. Publish a reply to the exact comment only after the owner approves it. Requests to build a large project are outside scope. |
+| Public answers | Draft a short explanation or a gist of a complex question. Cite sources for researched facts and match the language of the comment. Publish a reply to the exact comment only after the owner approves it. Requests to build a large project are outside scope. |
 | Moderation | Privately alert the channel owner as soon as each case is flagged, including ambiguous cases with material signs of abuse. The owner investigates and takes any action in Telegram. |
 
 The pilot uses the owner’s bot DM for private requests, answers, and reminders, and one public channel with a linked discussion group for community replies. The owner-only Telegram channel is outside bot intake. Public intake is text-only with bounded thread context. A new comment on an old post remains eligible if the thread can be verified from delivered updates or saved state. Private prompts, media, transcripts, notes, and reminders stay separate from public replies and review cases. With private-chat topics enabled, each request in the main bot DM starts a new topic automatically. Follow-up messages in that topic continue its separate conversation history. The default window uses up to ten preceding conversation messages per topic.
@@ -26,7 +26,7 @@ The pilot uses the owner’s bot DM for private requests, answers, and reminders
 | The owner approves every public draft | Confirmed |
 | Any relevant question requiring current sources qualifies for research | Confirmed |
 | Alert the owner privately as soon as each flagged case is detected | Confirmed |
-| Broad public topics, short answers and explanations, and Russian and English coverage | Confirmed |
+| Broad public topics, short answers and explanations, and replies in the commenter’s language | Confirmed |
 | Owner-only research, photo identification, voice transcription and notes, and automatically scheduled reminders delivered in the bot DM | Confirmed |
 | Owner-only image generation and editing initiated with `/image` or `/edit`, with a private budget receipt | Confirmed |
 | Private requests also come through the bot DM | Confirmed |

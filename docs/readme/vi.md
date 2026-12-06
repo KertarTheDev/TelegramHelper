@@ -7,7 +7,7 @@ TelegramHelper là bot Telegram viết bằng Rust, có thể chạy trên máy 
 ## Các tính năng
 
 - **Cuộc trò chuyện riêng của chủ sở hữu.** Hãy đặt câu hỏi hoặc gửi ảnh hay tin nhắn thoại. Khi cần thông tin mới, bot có thể tìm trên web và trích dẫn nguồn. Bot sẽ xin xác nhận trước khi lên lịch lời nhắc.
-- **Thảo luận công khai.** Bot soạn câu trả lời ngắn bằng tiếng Nga hoặc tiếng Anh cho nhóm thảo luận liên kết với kênh. Chủ sở hữu phải duyệt từng câu trả lời trước khi đăng. Thông báo kiểm duyệt được gửi riêng cho chủ sở hữu.
+- **Thảo luận công khai.** Bot soạn câu trả lời ngắn bằng ngôn ngữ của bình luận cho nhóm thảo luận liên kết với kênh. Chủ sở hữu phải duyệt từng câu trả lời trước khi đăng. Thông báo kiểm duyệt được gửi riêng cho chủ sở hữu.
 
 ## Bắt đầu
 

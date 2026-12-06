@@ -7,7 +7,7 @@ TelegramHelper è un bot Telegram scritto in Rust da ospitare sul proprio server
 ## Funzionalità
 
 - **Chat privata del proprietario.** Fai una domanda, invia una foto o registra un messaggio vocale. Se servono informazioni aggiornate, il bot può cercare sul web e citare le fonti. Prima di programmare un promemoria, ti chiede conferma.
-- **Discussione pubblica.** Il bot prepara brevi risposte in russo o inglese per il gruppo di discussione collegato al canale. Il proprietario approva ogni risposta prima della pubblicazione e riceve in privato gli avvisi di moderazione.
+- **Discussione pubblica.** Il bot prepara brevi risposte nella lingua del commento per il gruppo di discussione collegato al canale. Il proprietario approva ogni risposta prima della pubblicazione e riceve in privato gli avvisi di moderazione.
 
 ## Per iniziare
 

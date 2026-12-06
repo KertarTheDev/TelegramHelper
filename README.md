@@ -12,7 +12,7 @@ in a public channel’s linked discussion group.
 - **Owner’s DM.** Ask a question, send a photo, or record a voice note. The bot
   can search the web and cite sources when current information is needed. It
   asks you to confirm a reminder before scheduling it.
-- **Public discussion.** The bot drafts short answers in Russian or English.
+- **Public discussion.** The bot drafts short answers in the language of the comment.
   Every public reply requires the owner’s approval. Moderation alerts go to the
   owner privately.
 

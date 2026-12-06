@@ -7,7 +7,7 @@ TelegramHelper, Rust ile yazılmış ve kendi sunucunuzda çalıştırabileceği
 ## Bot neler yapar?
 
 - **Sahibin özel sohbeti.** Bir soru sorun ya da fotoğraf veya sesli ileti gönderin. Güncel bilgi gerektiğinde bot web’de arama yapıp kaynak gösterebilir. Hatırlatıcıyı planlamadan önce onayınızı ister.
-- **Herkese açık tartışma.** Bot, kanala bağlı tartışma grubu için Rusça veya İngilizce kısa yanıt taslakları hazırlar. Her yanıt yayımlanmadan önce sahibin onayından geçer. Moderasyon uyarıları sahibine özelden iletilir.
+- **Herkese açık tartışma.** Bot, kanala bağlı tartışma grubu için yorumun dilinde kısa yanıt taslakları hazırlar. Her yanıt yayımlanmadan önce sahibin onayından geçer. Moderasyon uyarıları sahibine özelden iletilir.
 
 ## Başlarken
 

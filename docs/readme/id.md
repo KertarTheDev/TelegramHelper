@@ -7,7 +7,7 @@ TelegramHelper adalah bot Telegram yang ditulis dalam Rust dan dapat dijalankan 
 ## Kemampuan bot
 
 - **Percakapan pribadi pemilik.** Ajukan pertanyaan atau kirim foto maupun pesan suara. Saat perlu informasi terbaru, bot bisa menelusuri web dan menyertakan sumber. Bot meminta konfirmasi sebelum menjadwalkan pengingat.
-- **Diskusi publik.** Bot menyiapkan draf jawaban singkat dalam bahasa Rusia atau Inggris untuk grup diskusi yang tertaut ke kanal. Pemilik harus menyetujui setiap jawaban sebelum dipublikasikan. Pemberitahuan moderasi dikirim secara pribadi kepada pemilik.
+- **Diskusi publik.** Bot menyiapkan draf jawaban singkat dalam bahasa komentar untuk grup diskusi yang tertaut ke kanal. Pemilik harus menyetujui setiap jawaban sebelum dipublikasikan. Pemberitahuan moderasi dikirim secara pribadi kepada pemilik.
 
 ## Memulai
 
