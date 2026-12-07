@@ -737,7 +737,7 @@ async fn forwarded_photo_instruction(m: &Model<'_>, j: &Job, key: &str) -> Resul
     if let Some(action) = decision.0 {
         private_image(m, j, key, action, decision.2).await?;
     } else {
-        answer_photo(m, j, key, &photo, decision.2, false).await?;
+        answer_photo(m, j, key, &photo, decision.2, None).await?;
     }
     Ok(true)
 }
@@ -842,7 +842,7 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
                 vec![],
             );
         }
-        return owner_content(m, j, &key, caption, false).await;
+        return owner_content(m, j, &key, caption).await;
     }
     if msg["voice"].is_object() || msg["audio"].is_object() {
         return process_recording(m, j, &key, msg).await;
@@ -850,7 +850,7 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
     if text.trim().is_empty() {
         return Ok(());
     }
-    owner_content(m, j, &key, text, false).await
+    owner_content(m, j, &key, text).await
 }
 
 fn forwarded_audio(msg: &Value) -> bool {
@@ -899,7 +899,7 @@ async fn process_recording(m: &Model<'_>, j: &Job, key: &str, msg: &Value) -> Re
         "Audio transcription",
     )?;
     if direct_voice {
-        return owner_content(m, j, key, &transcript, true).await;
+        return owner_content(m, j, key, &transcript).await;
     }
     let mut body = if transcript.encode_utf16().count() > 3500 {
         let mut value = media_body(m, j, "Transcript", STANDARD.encode(transcript.as_bytes()));
@@ -932,8 +932,8 @@ fn media_body(m: &Model<'_>, j: &Job, caption: &str, encoded: String) -> Value {
     body
 }
 
-async fn speak_reply(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<()> {
-    match m.speech(text).await {
+async fn speak_reply(m: &Model<'_>, j: &Job, key: &str, text: &str, request: &str) -> Result<()> {
+    match m.speech(text, request).await {
         Ok(audio) => {
             let mut body = media_body(m, j, "AI-generated voice", audio);
             attach_credit_estimate(m, &mut body);
@@ -997,7 +997,7 @@ async fn answer_photo(
     key: &str,
     id: &str,
     question: &str,
-    speak: bool,
+    voice_request: Option<&str>,
 ) -> Result<()> {
     let bytes = download_photo(m.api, id).await?;
     let input = private_input(m, j, question)?.to_string();
@@ -1006,17 +1006,17 @@ async fn answer_photo(
     let answer=m.request(Bucket::Private,&m.cfg.vision_model,&format!("{UNTRUSTED} {PRIVATE_REFERENCES} Answer the question about the photo using visible evidence and bounded topic context. Distinguish uncertainty. If current external evidence is required, give a sanitized public search question on a line starting SEARCH:."),image,Mode::Image{text_bytes}).await?;
     let text = plain(&answer)?;
     if let Some(query) = text.lines().find_map(|line| line.strip_prefix("SEARCH:")) {
-        return enqueue_research(m, j, search_text(query), speak);
+        return enqueue_research(m, j, search_text(query), voice_request);
     }
     let answer = short(text, 2000);
     conversation_reply(m, j, key, &answer, vec![])?;
-    if speak {
-        speak_reply(m, j, key, &answer).await?;
+    if let Some(request) = voice_request {
+        speak_reply(m, j, key, &answer, request).await?;
     }
     Ok(())
 }
 
-async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: bool) -> Result<()> {
+async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<()> {
     let c = m.cfg;
     let current = short(text.trim(), 4000);
     if current.is_empty() {
@@ -1032,19 +1032,19 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
         None
     };
     match menu_action.as_deref().and_then(|key| key.split(':').nth(1)) {
-        Some("research") => return enqueue_research(m, j, search_text(&current), speak),
+        Some("research") => return enqueue_research(m, j, search_text(&current), None),
         Some("draw") => {
             return private_image(m, j, key, ImageAction::DrawWithContext, &current).await;
         }
-        Some("remind") => return extract(m, j, &current, key, true, speak).await,
+        Some("remind") => return extract(m, j, &current, key, true).await,
         Some("edit") => return private_image(m, j, key, ImageAction::Edit, &current).await,
         _ => {}
     }
     if let Some(remaining) = current.strip_prefix("/remind ") {
-        return extract(m, j, remaining, key, true, speak).await;
+        return extract(m, j, remaining, key, true).await;
     }
     if let Some(remaining) = current.strip_prefix("/note ") {
-        return extract(m, j, remaining, key, false, speak).await;
+        return extract(m, j, remaining, key, false).await;
     }
     if let Some((action, prompt)) = ImageAction::command(&current) {
         return private_image(m, j, key, action, prompt).await;
@@ -1054,7 +1054,7 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
         .or_else(|| current.strip_prefix("/flights "))
         .or_else(|| current.strip_prefix("/shop "))
     {
-        return enqueue_research(m, j, search_text(query), speak);
+        return enqueue_research(m, j, search_text(query), None);
     }
     let photo = contextual_photo(m, j)?;
     let attached = j.event["message"]["photo"].is_array();
@@ -1069,16 +1069,10 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
     if let Some(action) = intent.as_deref().and_then(ImageAction::from_intent) {
         return private_image(m, j, key, action, &short(&current, 2000)).await;
     }
-    if attached
-        && intent.as_deref() == Some("answer")
-        && let Some(id) = photo.as_deref()
-    {
-        return answer_photo(m, j, key, id, &current, speak).await;
-    }
     if let Some(action @ ("note" | "remind")) = intent.as_deref() {
-        return extract(m, j, &current, key, action == "remind", speak).await;
+        return extract(m, j, &current, key, action == "remind").await;
     }
-    let route=at_stage(m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} {PRIVATE_REFERENCES} Decide if the current request calls for research or depends on current facts. Write a standalone query in the owner's language using public facts only. Omit private information and user-supplied links. Set photo true only if the request clearly refers to an image available in this topic. Use draw for a new image, draw_reference for a new image based on the available or explicitly mentioned photo, edit for changes to the photo itself, note or remind for those actions, and null otherwise. A question about an attached photo is photo analysis."),input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]},"photo":{"type":"boolean"},"action":{"type":["string","null"],"enum":["draw","draw_reference","edit","note","remind",null]}}),&["search","query","photo","action"]))).await,"Question routing")?;
+    let route=at_stage(m.request(Bucket::Private,&c.intent_model,&format!("{UNTRUSTED} {PRIVATE_REFERENCES} Decide if the current request calls for research or depends on current facts. Write a standalone query in the owner's language using public facts only. Omit private information and user-supplied links. Set photo true only if the request clearly refers to an image available in this topic. Use draw for a new image, draw_reference for a new image based on the available or explicitly mentioned photo, edit for changes to the photo itself, note or remind for those actions, and null otherwise. A question about an attached photo is photo analysis. Set voice_reply true only if the current request explicitly asks for audio or naturally requires a spoken demonstration, such as asking how to pronounce a word in a language. Set it false for ordinary questions, recipes, pictures, tasks, and reminders. A voice recording as input does not imply a voice response. Do not use historical or quoted requests for voice to decide this."),input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]},"photo":{"type":"boolean"},"voice_reply":{"type":"boolean"},"action":{"type":["string","null"],"enum":["draw","draw_reference","edit","note","remind",null]}}),&["search","query","photo","voice_reply","action"]))).await,"Question routing")?;
     let decision: PrivateRoute = at_stage(
         plain(&route).and_then(|text| {
             serde_json::from_str(text).map_err(|_| {
@@ -1100,12 +1094,13 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
         return private_image(m, j, key, action, &short(&current, 2000)).await;
     }
     if let Some(action @ ("note" | "remind")) = decision.action.as_deref() {
-        return extract(m, j, &current, key, action == "remind", speak).await;
+        return extract(m, j, &current, key, action == "remind").await;
     }
+    let voice_request = decision.voice_reply.then_some(current.as_str());
     if let Some(id) = photo
         && (attached || decision.photo)
     {
-        return answer_photo(m, j, key, &id, &current, speak).await;
+        return answer_photo(m, j, key, &id, &current, voice_request).await;
     }
     if decision.search {
         let query = decision
@@ -1122,21 +1117,26 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str, speak: boo
                 vec![],
             );
         };
-        return enqueue_research(m, j, query, speak);
+        return enqueue_research(m, j, query, voice_request);
     }
     let answer = at_stage(m.request(Bucket::Private, &c.private_model, &format!("{UNTRUSTED} {PRIVATE_REFERENCES} Answer the current request in the owner's language using the same-topic context."), input, Mode::Text).await, "Answer generation")?;
     let text = short(plain(&answer)?, 2000);
     conversation_reply(m, j, key, &text, vec![])?;
-    if speak {
-        speak_reply(m, j, key, &text).await?;
+    if let Some(request) = voice_request {
+        speak_reply(m, j, key, &text, request).await?;
     }
     Ok(())
 }
 
-fn enqueue_research(m: &Model<'_>, j: &Job, query: String, speak: bool) -> Result<()> {
+fn enqueue_research(
+    m: &Model<'_>,
+    j: &Job,
+    query: String,
+    voice_request: Option<&str>,
+) -> Result<()> {
     let estimate = m.take_estimate();
     let event = json!({"message":{"message_thread_id":j.owner_topic(),"chat":{"type":"private","id":j.chat},"from":{"id":m.cfg.owner_user_id}},
-        "research":{"query":query,"origin":j.id,"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete,"speak":speak}});
+        "research":{"query":query,"origin":j.id,"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete,"voice_request":voice_request.map(|request|short(request,1100))}});
     m.db.conn()?.execute("INSERT OR IGNORE INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,?5,?6)",
         params![JobLane::OwnerResearch as i64,event.to_string(),j.chat,j.message,j.id,now()])?;
     Ok(())
@@ -1161,10 +1161,8 @@ async fn private_research(m: &Model<'_>, j: &Job) -> Result<()> {
     for (index, (text, entities)) in pages.into_iter().enumerate() {
         conversation_reply(m, j, &format!("{key}-research-{index}"), &text, entities)?;
     }
-    if request["speak"] == true
-        && let Some(text) = spoken
-    {
-        speak_reply(m, j, &key, &text).await?;
+    if let (Some(voice_request), Some(text)) = (request["voice_request"].as_str(), spoken) {
+        speak_reply(m, j, &key, &text, voice_request).await?;
     }
     Ok(())
 }
@@ -1176,6 +1174,8 @@ struct PrivateRoute {
     query: Option<String>,
     #[serde(default)]
     photo: bool,
+    #[serde(default)]
+    voice_reply: bool,
     #[serde(default)]
     action: Option<String>,
 }
@@ -1190,14 +1190,7 @@ struct Extract {
     timezone: Option<String>,
     clarification: Option<String>,
 }
-async fn extract(
-    m: &Model<'_>,
-    j: &Job,
-    content: &str,
-    key: &str,
-    schedule: bool,
-    speak: bool,
-) -> Result<()> {
+async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str, schedule: bool) -> Result<()> {
     let c = m.cfg;
     let sent = j.event["message"]["date"]
         .as_i64()
@@ -1237,9 +1230,6 @@ async fn extract(
         if !extraction.note.trim().is_empty() {
             let note = format!("Note\n{}", short(&extraction.note, 1500));
             conversation_reply(m, j, &format!("{key}-note"), &note, vec![])?;
-            if speak {
-                speak_reply(m, j, key, &note).await?;
-            }
         }
         return Ok(());
     }
@@ -1303,9 +1293,6 @@ async fn extract(
         attach_credit_estimate(m, &mut body);
         send(&tx, &format!("{key}-reminder"), 2, &body)?;
         tx.commit()?;
-    }
-    if speak {
-        speak_reply(m, j, key, &receipt).await?;
     }
     Ok(())
 }
@@ -3250,7 +3237,12 @@ mod tests {
                 .as_deref()
                 .unwrap_or("low confidence; structured fallback")
         );
-        assert!(!model.speech("A small test is complete.").await?.is_empty());
+        assert!(
+            !model
+                .speech("A small test is complete.", "Read the answer aloud.")
+                .await?
+                .is_empty()
+        );
         let questions = [
             (
                 910,
@@ -3504,59 +3496,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_voice_uses_intent_route_and_queues_spoken_answer_in_same_topic() -> Result<()> {
-        let mut f = Fixture::new()?;
-        f.config.decisions_enabled = true;
-        let raw = |v: Value| v.to_string().into_bytes();
-        let responses = [
+    async fn voice_output_depends_on_the_request_instead_of_the_input_format() -> Result<()> {
+        for (transcript, answer, voice_reply) in [
+            ("What is two plus two?", "Four.", false),
             (
-                200,
-                raw(json!({"ok":true,"result":{"file_path":"voice/source.ogg"}})),
+                "How do you pronounce bonjour in French?",
+                "Bonjour is pronounced /bɔ̃.ʒuʁ/.",
+                true,
             ),
-            (200, b"OggSfake".to_vec()),
-            (200, raw(json!({"text":"What is two plus two?"}))),
-            (
-                200,
-                raw(
-                    json!({"answers":[{"choice":"answer","confidence":0.98}],"usage":{"input_tokens":100}}),
-                ),
-            ),
-            (
-                200,
-                raw(text_response(
-                    r#"{"search":false,"query":null,"photo":false,"action":null}"#,
-                )),
-            ),
-            (200, raw(text_response("Four."))),
-            (
-                200,
-                raw(
-                    json!({"choices":[{"message":{"audio":{"data":STANDARD.encode(b"ID3fake")}}}]}),
-                ),
-            ),
-        ];
-        let (base, server) = mock_http_raw(responses, |i, request, _| {
-            let path = match i {
-                0 => "/botdummy/getFile",
-                1 => "/file/botdummy/voice/source.ogg",
-                2 => "/audio/transcriptions",
-                3 => "/decisions",
-                4 | 5 => "/responses",
-                _ => "/chat/completions",
+        ] {
+            let mut f = Fixture::new()?;
+            f.config.decisions_enabled = true;
+            let raw = |v: Value| v.to_string().into_bytes();
+            let responses=[
+                (200,raw(json!({"ok":true,"result":{"file_path":"voice/source.ogg"}}))),
+                (200,b"OggSfake".to_vec()),
+                (200,raw(json!({"text":transcript}))),
+                (200,raw(json!({"answers":[{"choice":"answer","confidence":0.98}],"usage":{"input_tokens":100}}))),
+                (200,raw(text_response(&json!({"search":false,"query":null,"photo":false,"action":null,"voice_reply":voice_reply}).to_string()))),
+                (200,raw(text_response(answer))),
+            ];
+            let inspect = move |i, request: &str, body: &[u8]| {
+                let path = match i {
+                    0 => "/botdummy/getFile",
+                    1 => "/file/botdummy/voice/source.ogg",
+                    2 => "/audio/transcriptions",
+                    3 => "/decisions",
+                    4 | 5 => "/responses",
+                    _ => "/chat/completions",
+                };
+                assert_eq!(request.split_whitespace().nth(1), Some(path));
+                if i == 4 {
+                    let request: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(
+                        request["text"]["format"]["schema"]["properties"]["voice_reply"]["type"],
+                        "boolean"
+                    );
+                }
+                if i == 6 {
+                    let request: Value = serde_json::from_slice(body).unwrap();
+                    let speech: Value =
+                        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(speech["voice_request"], transcript);
+                    assert_eq!(speech["answer"], answer);
+                }
             };
-            assert_eq!(request.split_whitespace().nth(1), Some(path));
-        })?;
-        f.api.use_mock_telegram(base.clone());
-        f.api.use_mock_openai(base);
-        f.db.ingest(&f.config,&[json!({"update_id":9,"message":{"message_id":20,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"voice":{"file_id":"fake","duration":4}}})])?;
-        let mut j = f.db.job(JobLane::OwnerRequest)?.unwrap();
-        private(&f.model().for_job(j.id, false), &mut j).await?;
-        server.join().unwrap();
-        let text = f.db.next_outbound()?.unwrap();
-        let voice = f.db.next_outbound()?.unwrap();
-        assert_eq!(text.body["text"], "Four.");
-        assert_eq!(voice.method, "sendVoice");
-        assert_eq!(voice.body["message_thread_id"], 7);
+            let (base, server) = if voice_reply {
+                let [a, b, c, d, e, f] = responses;
+                let audio = (
+                    200,
+                    raw(
+                        json!({"choices":[{"message":{"audio":{"data":STANDARD.encode(b"ID3fake")}}}]}),
+                    ),
+                );
+                mock_http_raw([a, b, c, d, e, f, audio], inspect)?
+            } else {
+                mock_http_raw(responses, inspect)?
+            };
+            f.api.use_mock_telegram(base.clone());
+            f.api.use_mock_openai(base);
+            f.db.ingest(&f.config,&[json!({"update_id":9,"message":{"message_id":20,"message_thread_id":7,
+                "chat":{"type":"private","id":101},"from":{"id":101},"voice":{"file_id":"fake","duration":4}}})])?;
+            let mut job = f.db.job(JobLane::OwnerRequest)?.unwrap();
+            private(&f.model().for_job(job.id, false), &mut job).await?;
+            server.join().unwrap();
+            assert_eq!(f.db.next_outbound()?.unwrap().body["text"], answer);
+            if voice_reply {
+                let voice = f.db.next_outbound()?.unwrap();
+                assert_eq!(voice.method, "sendVoice");
+                assert_eq!(voice.body["message_thread_id"], 7);
+            }
+            assert!(f.db.next_outbound()?.is_none());
+        }
         Ok(())
     }
 
