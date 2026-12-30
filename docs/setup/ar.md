@@ -1,6 +1,6 @@
 # إعداد Helper
 
-[English](../setup.md) · [لغات أخرى](../../README.md#languages)
+[English](../setup.md) · [لغات أخرى](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 يعمل Helper عبر Docker Compose على خادم Linux يعمل باستمرار. استخدم حسابًا غير root يمكنه الوصول إلى خدمة Docker التي لا تعيد تعيين UID. اسمح باتصالات HTTPS الصادرة إلى تيليغرام وOpenAI. لا حاجة إلى قواعد للشبكة الواردة.
 

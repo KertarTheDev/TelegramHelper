@@ -1,6 +1,6 @@
 # Thiết lập Helper
 
-[English](../setup.md) · [Ngôn ngữ khác](../../README.md#languages)
+[English](../setup.md) · [Ngôn ngữ khác](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper chạy bằng Docker Compose trên máy chủ Linux luôn bật. Dùng tài khoản không có quyền root nhưng truy cập được daemon Docker không ánh xạ lại UID. Cho phép HTTPS đi ra tới Telegram và OpenAI. Không cần quy tắc mạng cho kết nối đến.
 

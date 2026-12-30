@@ -17,7 +17,7 @@ The pilot uses the owner’s bot DM for private requests, answers, and reminders
 - Use the question and the post's context to decide whether there is a useful answer that fits a single Telegram message. A short explanation of a term in the post or a summary of a recent release fits. Draft directly from the supplied post or thread when it answers the question, and attribute the explanation to that context. Use current sources for claims that need verification.
 - If a request calls for creating a deliverable, sustained research, repeated tool use, or a long implementation, answer a clearly separable in-scope question only when the answer would stand on its own. Otherwise leave the comment alone. A request can be benign and outside the pilot's remit.
 - Proposed effort limits are one draft per comment, one bounded evidence-gathering pass per researched draft, and a target of up to about 150 words. Give the gist first. Allow a brief friendly aside when it suits the thread.
-- Configure a deployment budget for OpenAI API usage. Proposed public defaults are **three drafts per day across the channel** and **one draft per commenter per day**. Count context-only drafts toward both limits. Track paid classification and drafting against a configurable allocation within the shared grant. Give private work its own allowance and reserve some public capacity for moderation. When the draft allowance is exhausted, continue moderation within its allocation. Deliver already-flagged alerts and notify the owner privately if the moderation allocation is exhausted and coverage pauses.
+- Configure a deployment budget for OpenAI API usage. The current public limits are **three drafts per day across the channel** and **one draft per commenter per day**. Count context-only drafts toward both limits. Track paid classification and drafting against a configurable allocation within the shared grant. Give private work its own allowance and reserve some public capacity for moderation. When the draft allowance is exhausted, continue moderation within its allocation. Deliver already-flagged alerts and notify the owner privately if the moderation allocation is exhausted and coverage pauses.
 
 ## Decisions
 
@@ -34,15 +34,15 @@ The pilot uses the owner’s bot DM for private requests, answers, and reminders
 | Deployment | Docker Compose on an always-on Linux host |
 | Pilot grant allocation | Confirmed US$100 monthly total and US$50 private allocation. Configurable defaults for the other US$50 are US$35 for public drafting and research and US$15 for classification. Three drafts per day and one per commenter. |
 | Renewal date | Operator setting, defaults to the first day of each month at midnight UTC. Explicit fixed grants remain supported. |
-| Private conversation | Confirmed at least 25 previous messages by default, including voice transcripts and photo context. Split long replies and preview validated citations. |
+| Private conversation | Confirmed minimum default window of 25 messages. Helper uses up to 30 by default, including voice transcripts and photo context. Split long replies and preview validated citations. |
 
 The starting design uses OpenAI's hosted web search, Rust 2024, SQLite, and Telegram long polling. Keep public monitoring off until the public channel and usage limits are configured. Keep all writes limited to the authorized owner and approved destinations. For private photos, distinguish what is visible from a tentative identification. For voice, make the transcript and any generated note distinguishable and flag uncertain details before scheduling an action.
 
 ## Pilot controls
 
-- Configure the owner's numeric user and private chat IDs, permitted channel and discussion pairs, per-channel scope and languages, and model and spend limits outside source control.
-- Make public replies independently pausable. Keep a private review queue for pending drafts, flagged cases, and delivery failures. Drafts expire after a configurable interval and must be re-researched if the evidence has gone stale.
-- Before pilot launch, set the expiry and local retention schedule. Suggested defaults are 24 hours for a public draft, seven days for retained text and drafts, and 30 days for minimal action records. Retain active thread bindings and deduplication keys long enough for the supported comment window. Recheck applicable provider retention and explain the processing to the pilot community before activating group monitoring. [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data)
+- Configure the owner's numeric user and private chat IDs, the linked channel and discussion IDs, and model and spend limits outside source control.
+- Make public replies independently pausable. Keep a private review queue for pending drafts, flagged cases, and delivery failures. Drafts expire after 24 hours and must be re-researched if the evidence has gone stale.
+- The pilot uses 24 hours for a public draft, seven days for retained text and drafts, and 30 days for minimal action records. Retain active thread bindings and deduplication keys long enough for the supported comment window. Recheck applicable provider retention and explain the processing to the pilot community before activating group monitoring. [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data)
 - Track eligible questions, draft approval or rejection, owner corrections, false moderation flags, end-to-end delay, throttling, and API usage. Review these with the owner before expanding to other channels.
 
 ## Pilot acceptance

@@ -1,6 +1,6 @@
 # Helper einrichten
 
-[English](../setup.md) · [Weitere Sprachen](../../README.md#languages)
+[English](../setup.md) · [Weitere Sprachen](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper läuft mit Docker Compose auf einem dauerhaft eingeschalteten Linux-Server. Verwende ein Konto ohne Root-Rechte mit Zugriff auf einen Docker-Daemon ohne UID-Umsetzung. Erlaube ausgehendes HTTPS zu Telegram und OpenAI. Eingehende Netzwerkregeln sind nicht erforderlich.
 

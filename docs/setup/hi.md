@@ -1,6 +1,6 @@
 # Helper का सेटअप
 
-[English](../setup.md) · [अन्य भाषाएँ](../../README.md#languages)
+[English](../setup.md) · [अन्य भाषाएँ](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper लगातार चालू रहने वाले Linux सर्वर पर Docker Compose से चलता है। ऐसा गैर-root खाता इस्तेमाल करें जिसे UID रीमैपिंग के बिना Docker डेमन का ऐक्सेस हो। Telegram और OpenAI के लिए बाहर जाने वाले HTTPS कनेक्शन की अनुमति दें। इनबाउंड नेटवर्क नियमों की ज़रूरत नहीं है।
 

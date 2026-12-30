@@ -1,6 +1,6 @@
 # Configurar Helper
 
-[English](../setup.md) · [Otros idiomas](../../README.md#languages)
+[English](../setup.md) · [Otros idiomas](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper funciona con Docker Compose en un servidor Linux siempre encendido. Usa una cuenta sin privilegios de root con acceso a un demonio Docker sin reasignación de UID. Permite HTTPS saliente hacia Telegram y OpenAI. No hacen falta reglas de entrada.
 

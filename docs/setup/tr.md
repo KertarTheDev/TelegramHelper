@@ -1,6 +1,6 @@
 # Helper kurulumu
 
-[English](../setup.md) · [Diğer diller](../../README.md#languages)
+[English](../setup.md) · [Diğer diller](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper, sürekli açık bir Linux sunucusunda Docker Compose ile çalışır. UID eşlemesi yapmayan bir Docker daemon’una erişimi olan, root yetkisi bulunmayan bir hesap kullanın. Telegram ve OpenAI’ye giden HTTPS trafiğine izin verin. Gelen bağlantılar için kural gerekmez.
 

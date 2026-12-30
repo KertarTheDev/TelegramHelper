@@ -1,6 +1,6 @@
 # Helper 설정
 
-[English](../setup.md) · [다른 언어](../../README.md#languages)
+[English](../setup.md) · [다른 언어](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper는 상시 가동 Linux 서버에서 Docker Compose로 실행합니다. UID 재매핑을 사용하지 않는 Docker 데몬에 접근할 수 있는 비-root 계정을 사용하세요. Telegram과 OpenAI로 나가는 HTTPS를 허용하세요. 인바운드 네트워크 규칙은 필요 없습니다.
 

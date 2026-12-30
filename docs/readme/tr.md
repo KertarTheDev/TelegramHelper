@@ -1,12 +1,12 @@
 # TelegramHelper
 
-[English](../../README.md) · [Diğer diller](../../README.md#languages)
+[English](../../README.md) · [Diğer diller](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
-TelegramHelper, Rust ile yazılmış ve kendi sunucunuzda çalıştırabileceğiniz bir Telegram botudur. Araştırma yapmanıza, fotoğraflardaki nesneleri tanımanıza, sesli iletileri notlara dönüştürmenize ve onayladığınız hatırlatıcıları planlamanıza yardımcı olur.
+TelegramHelper, Rust ile yazılmış ve kendi sunucunuzda çalıştırabileceğiniz bir Telegram botudur. Araştırma yapmanıza, fotoğraflardaki nesneleri tanımanıza, sesli iletileri notlara dönüştürmenize ve hatırlatıcıları planlamanıza yardımcı olur.
 
 ## Bot neler yapar?
 
-- **Sahibin özel sohbeti.** Bir soru sorun ya da fotoğraf veya sesli ileti gönderin. Güncel bilgi gerektiğinde bot web’de arama yapıp kaynak gösterebilir. Hatırlatıcıyı planlamadan önce onayınızı ister.
+- **Sahibin özel sohbeti.** Bir soru sorun ya da fotoğraf veya sesli ileti gönderin. Güncel bilgi gerektiğinde bot web’de arama yapıp kaynak gösterebilir. Açıkça belirtilen hatırlatıcıları hemen planlar ve eksik bilgileri sorar.
 - **Herkese açık tartışma.** Bot, kanala bağlı tartışma grubu için yorumun dilinde kısa yanıt taslakları hazırlar. Her yanıt yayımlanmadan önce sahibin onayından geçer. Moderasyon uyarıları sahibine özelden iletilir.
 
 ## Başlarken

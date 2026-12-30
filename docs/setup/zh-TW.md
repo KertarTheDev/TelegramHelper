@@ -1,6 +1,6 @@
 # 設定 Helper
 
-[English](../setup.md) · [其他語言](../../README.md#languages)
+[English](../setup.md) · [其他語言](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper 透過 Docker Compose 在持續運作的 Linux 伺服器上執行。請使用可存取 Docker 常駐程式的非 root 帳號，且常駐程式不應重新對應 UID。允許連往 Telegram 與 OpenAI 的對外 HTTPS，無須設定入站網路規則。
 

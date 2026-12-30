@@ -1,6 +1,6 @@
 # Menyiapkan Helper
 
-[English](../setup.md) · [Bahasa lain](../../README.md#languages)
+[English](../setup.md) · [Bahasa lain](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper berjalan dengan Docker Compose di server Linux yang terus menyala. Gunakan akun non-root yang dapat mengakses daemon Docker tanpa pemetaan ulang UID. Izinkan HTTPS keluar ke Telegram dan OpenAI. Aturan jaringan masuk tidak diperlukan.
 

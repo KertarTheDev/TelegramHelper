@@ -1,12 +1,12 @@
 # TelegramHelper
 
-[English](../../README.md) · [Altre lingue](../../README.md#languages)
+[English](../../README.md) · [Altre lingue](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
-TelegramHelper è un bot Telegram scritto in Rust da ospitare sul proprio server. Aiuta il proprietario a fare ricerche, identificare oggetti nelle foto, trasformare i messaggi vocali in appunti e programmare promemoria confermati.
+TelegramHelper è un bot Telegram scritto in Rust da ospitare sul proprio server. Aiuta il proprietario a fare ricerche, identificare oggetti nelle foto, trasformare i messaggi vocali in appunti e programmare promemoria.
 
 ## Funzionalità
 
-- **Chat privata del proprietario.** Fai una domanda, invia una foto o registra un messaggio vocale. Se servono informazioni aggiornate, il bot può cercare sul web e citare le fonti. Prima di programmare un promemoria, ti chiede conferma.
+- **Chat privata del proprietario.** Fai una domanda, invia una foto o registra un messaggio vocale. Se servono informazioni aggiornate, il bot può cercare sul web e citare le fonti. Programma subito i promemoria chiari e chiede i dettagli mancanti.
 - **Discussione pubblica.** Il bot prepara brevi risposte nella lingua del commento per il gruppo di discussione collegato al canale. Il proprietario approva ogni risposta prima della pubblicazione e riceve in privato gli avvisi di moderazione.
 
 ## Per iniziare

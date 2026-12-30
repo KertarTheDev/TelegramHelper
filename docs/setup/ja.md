@@ -1,6 +1,6 @@
 # Helper のセットアップ
 
-[English](../setup.md) · [他の言語](../../README.md#languages)
+[English](../setup.md) · [他の言語](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper は常時稼働の Linux サーバーで Docker Compose を使って動作します。UID の再マッピングを行わない Docker デーモンにアクセスできる非 root アカウントを使用します。Telegram と OpenAI への送信 HTTPS を許可してください。受信側のネットワーク規則は不要です。
 

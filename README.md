@@ -18,6 +18,17 @@ in a public channel’s linked discussion group.
   Every public reply requires the owner’s approval. Moderation alerts go to the
   owner privately.
 
+## Private conversations
+
+Start a topic and send follow-ups there. Helper uses up to 30 previous messages
+from the last seven days by default. Reply to a photo to select it for analysis
+or editing. Use `/image` to generate an image and `/edit` to change one.
+
+Long answers are split into ordered messages. Research answers include clickable
+citations and request Telegram previews for verified links. Forwarded recordings
+are transcribed as reference material. Direct voice requests also get an answer.
+Long transcripts arrive as text files.
+
 ## Upgrading to 0.2.0
 
 Follow the [Ubuntu upgrade and rollback guide](docs/upgrade-0.2.0.md). Review the [budget and history settings](docs/setup.md#budget-and-upgrade-settings)
@@ -55,4 +66,4 @@ and needs no inbound ports.
 [Tiếng Việt](docs/readme/vi.md) · [简体中文](docs/readme/zh-CN.md) ·
 [繁體中文](docs/readme/zh-TW.md)
 
-Every language above includes the project overview and complete setup guide.
+Each language includes an overview and setup guide. The detailed Ubuntu upgrade guide is in English.

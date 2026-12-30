@@ -1,6 +1,6 @@
 # Helper সেটআপ করুন
 
-[English](../setup.md) · [অন্যান্য ভাষা](../../README.md#languages)
+[English](../setup.md) · [অন্যান্য ভাষা](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper সবসময় চালু থাকা Linux সার্ভারে Docker Compose দিয়ে চলে। UID পুনর্ম্যাপিং ছাড়া Docker ডিমনে প্রবেশাধিকার আছে এমন নন-root অ্যাকাউন্ট ব্যবহার করুন। Telegram ও OpenAI-তে আউটবাউন্ড HTTPS চালু রাখুন। ইনবাউন্ড নেটওয়ার্ক নিয়ম দরকার নেই।
 

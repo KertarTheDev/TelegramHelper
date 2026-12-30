@@ -1,6 +1,6 @@
 # Helper کی ترتیب
 
-[English](../setup.md) · [دیگر زبانیں](../../README.md#languages)
+[English](../setup.md) · [دیگر زبانیں](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
 
 Helper مسلسل چلنے والے Linux سرور پر Docker Compose کے ذریعے چلتا ہے۔ غیر root اکاؤنٹ استعمال کریں جسے UID کی نئی میپنگ کے بغیر Docker daemon تک رسائی ہو۔ Telegram اور OpenAI کے لیے باہر جانے والے HTTPS کنکشن کی اجازت دیں۔ اندر آنے والے کنکشن کے لیے نیٹ ورک قواعد درکار نہیں۔
 
