@@ -1,8 +1,5 @@
 owner_user_id = 0
 owner_chat_id = 0
-channel_id = 0
-discussion_id = 0
-public_enabled = false
 # Set this to the owner’s IANA time zone on the deployment host.
 timezone = "UTC"
 # Monthly budget in US cents. Reset at midnight UTC on day 1–28.
@@ -13,20 +10,21 @@ period_start = 0
 period_end = 0
 private_cents = 5000
 private_request_cents = 1000
-public_request_cents = 50
-public_cents = 3500
-classification_cents = 1500
-# Previous private messages per topic. Set to 0 to disable memory.
-private_history_messages = 30
-decisions_enabled = true
+# Private topic token ceiling. Input, request and cost limits still apply.
+# Set to zero to disable memory.
+private_history_tokens = 1050000
+reasoning_effort = "medium"
+routine_effort = "low"
+image_quality = "high"
+# Enable only to use the optional Luna Decisions shortcut.
+decisions_enabled = false
 
 # Optional overrides must use an implemented model and pricing profile.
 intent_model = "gpt-6-luna"
-context_model = "gpt-6-luna"
-research_model = "gpt-6.1-terra"
-private_model = "gpt-6.2-sol"
-vision_model = "gpt-6.1-terra"
-image_model = "gpt-image-2.5-flare"
+context_model = "gpt-6.3-astra"
+research_model = "gpt-6.3-astra"
+private_model = "gpt-6.3-astra"
+vision_model = "gpt-6.3-astra"
+image_model = "gpt-image-2.6-sunburst"
 transcribe_model = "gpt-transcribe"
 extract_model = "gpt-6-luna"
-moderation_model = "omni-moderation-latest"

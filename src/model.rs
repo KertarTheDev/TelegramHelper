@@ -8,13 +8,24 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::{cell::Cell, time::Duration};
 
+pub const CONTEXT_WINDOW: usize = 1_050_000;
+const MAX_INPUT: usize = 922_000;
+const LONG_INPUT: i64 = 272_000;
+const PRIVATE_SCHEMA_OUTPUT: i64 = 2048;
+pub const PRIVATE_TEXT_OUTPUT: i64 = 6000;
+const SEARCH_INPUT_RESERVE: i64 = 140_000;
+pub const SEARCH_OUTPUT: i64 = 2000;
+pub const SEARCH_TOOLS: i64 = 5;
 const SEARCH_NANODOLLARS: i64 = 10_000_000;
 const TRANSCRIPTION_NANODOLLARS_PER_SECOND: i64 = 75_000;
 const IMAGE_GENERATION_RESERVE_MICRODOLLARS: i64 = 100_000;
 const IMAGE_EDIT_RESERVE_MICRODOLLARS: i64 = 250_000;
 
 pub fn supports_image_model(model: &str) -> bool {
-    matches!(model, "gpt-image-2.5-flare" | "gpt-image-2.5-sunburst")
+    matches!(
+        model,
+        "gpt-image-2.5-flare" | "gpt-image-2.5-sunburst" | "gpt-image-2.6-sunburst"
+    )
 }
 
 fn image_nanos(usage: &Value) -> Option<i64> {
@@ -38,30 +49,33 @@ pub struct CreditEstimate {
     pub incomplete: bool,
 }
 
-#[derive(Clone, Copy)]
-pub enum Bucket {
-    Private,
-    Public,
-    Classification,
+pub enum Task {
+    Route,
+    Extract,
+    ImageBrief,
+    Vision,
+    Answer,
 }
-impl Bucket {
-    fn name(self) -> &'static str {
+impl Task {
+    fn settings(self, c: &Config) -> (&str, &str) {
         match self {
-            Self::Private => "private",
-            Self::Public => "public",
-            Self::Classification => "classification",
+            Self::Route => (&c.intent_model, &c.routine_effort),
+            Self::Extract => (&c.extract_model, &c.routine_effort),
+            Self::ImageBrief => (&c.context_model, &c.reasoning_effort),
+            Self::Vision => (&c.vision_model, &c.reasoning_effort),
+            Self::Answer => (&c.private_model, &c.reasoning_effort),
         }
     }
-    fn cents(self, c: &Config) -> i64 {
-        match self {
-            Self::Private => c.private_cents,
-            Self::Public => c.public_cents,
-            Self::Classification => c.classification_cents,
-        }
-    }
+}
+fn request_spend(db: &rusqlite::Connection, id: i64) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT coalesce(sum(micros),0) FROM usage WHERE request_id=?1",
+        [id],
+        |r| r.get(0),
+    )
 }
 
-fn remaining_budget(db: &rusqlite::Connection, c: &Config, bucket: Bucket, at: i64) -> Result<i64> {
+fn remaining_budget(db: &rusqlite::Connection, c: &Config, at: i64) -> Result<i64> {
     let (start, end) = c.period(at);
     if !(start..end).contains(&at) {
         return Ok(0);
@@ -76,16 +90,16 @@ fn remaining_budget(db: &rusqlite::Connection, c: &Config, bucket: Bucket, at: i
     }
     let (used,total):(i64,i64) = db.query_row(
         "SELECT coalesce(sum(micros) FILTER(WHERE bucket=?1),0),coalesce(sum(micros),0) FROM usage WHERE created>=?2 AND created<?3",
-        params![bucket.name(), start,end],
+        params!["private", start,end],
         |r| Ok((r.get(0)?,r.get(1)?)),
     )?;
-    Ok((bucket.cents(c) * 10_000 - used)
+    Ok((c.private_cents * 10_000 - used)
         .min(c.budget_cents * 10_000 - total)
         .max(0))
 }
 
 pub fn private_budget_remaining(db: &Store, c: &Config) -> Result<i64> {
-    remaining_budget(&db.conn()?, c, Bucket::Private, now())
+    remaining_budget(&db.conn()?, c, now())
 }
 pub struct Model<'a> {
     pub api: &'a Api,
@@ -102,6 +116,56 @@ struct Pricing {
     cached: i64,
     output: i64,
 }
+impl Pricing {
+    fn reserve_cost(&self, input: i64, output: i64) -> i64 {
+        if input > LONG_INPUT {
+            input * self.ceiling_input * 2 + (output * self.ceiling_output * 3 + 1) / 2
+        } else {
+            input * self.ceiling_input + output * self.ceiling_output
+        }
+    }
+}
+
+pub fn supports_text_model(model: &str) -> bool {
+    rates(model).is_some()
+}
+
+// Most follow-ups need a routing call and a second call with the same history.
+// Leave space for instructions, the new request and a possible vision input.
+// The actual ledger is still checked separately before each generation.
+pub fn history_limit(c: &Config, photo: bool) -> usize {
+    if !c.memory_enabled() {
+        return 0;
+    }
+    let Some(router) = rates(&c.intent_model) else {
+        return 0;
+    };
+    let Some(answer) = rates(&c.private_model) else {
+        return 0;
+    };
+    let Some(vision) = rates(&c.vision_model) else {
+        return 0;
+    };
+    let extra = if photo { 32_000 } else { 0 };
+    let mut high = c.private_history_tokens.min(MAX_INPUT - 8192 - extra);
+    let mut low = 0;
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let n = mid as i64 + 8192;
+        let mut reply = answer.reserve_cost(n, PRIVATE_TEXT_OUTPUT);
+        if photo {
+            reply = reply.max(vision.reserve_cost(n + extra as i64, PRIVATE_TEXT_OUTPUT));
+        }
+        if router.reserve_cost(n, PRIVATE_SCHEMA_OUTPUT) + reply <= c.private_request_cents * 10_000
+        {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
 fn rates(model: &str) -> Option<Pricing> {
     // Ceilings are in microdollars per token and stay conservative for the ledger.
     // Standard-rate estimates are in nanodollars per token.
@@ -109,7 +173,7 @@ fn rates(model: &str) -> Option<Pricing> {
         "gpt-6-luna" => (1, 2, 100, 10, 500),
         "gpt-6.1-terra" => (2, 6, 1_000, 50, 5_000),
         "gpt-6.2-sol" => (3, 12, 2_000, 100, 10_000),
-        "gpt-6.2-astra" => (9, 45, 8_000, 400, 40_000),
+        "gpt-6.2-astra" | "gpt-6.3-astra" => (9, 45, 8_000, 400, 40_000),
         _ => return None,
     };
     Some(Pricing {
@@ -135,9 +199,9 @@ fn estimate_responses(p: &Pricing, usage: &Value, search_calls: i64) -> CreditEs
                 .clamp(0, input);
             CreditEstimate {
                 nanodollars: search_cost
-                    + (input - cached) * p.input
-                    + cached * p.cached
-                    + output * p.output,
+                    + ((input - cached) * p.input + cached * p.cached)
+                        * if input > LONG_INPUT { 2 } else { 1 }
+                    + output * p.output * if input > LONG_INPUT { 3 } else { 2 } / 2,
                 incomplete: false,
             }
         }
@@ -173,16 +237,8 @@ impl<'a> Model<'a> {
     pub fn take_estimate(&self) -> CreditEstimate {
         self.estimate.take()
     }
-    pub fn for_job(mut self, id: i64, public: bool) -> Self {
-        self.request = Some((
-            id,
-            10_000
-                * if public {
-                    self.cfg.public_request_cents
-                } else {
-                    self.cfg.private_request_cents
-                },
-        ));
+    pub fn for_job(mut self, id: i64) -> Self {
+        self.request = Some((id, 10_000 * self.cfg.private_request_cents));
         self
     }
     pub fn request_id(&self) -> Option<i64> {
@@ -213,20 +269,16 @@ impl<'a> Model<'a> {
         }
         self.provider_error(id, err)
     }
-    fn reserve(&self, bucket: Bucket, micros: i64) -> Result<i64> {
-        self.reserve_with_headroom(bucket, micros, 0)
+    fn reserve(&self, micros: i64) -> Result<i64> {
+        self.reserve_with_headroom(micros, 0)
     }
 
-    fn reserve_with_headroom(&self, bucket: Bucket, micros: i64, headroom: i64) -> Result<i64> {
+    fn reserve_with_headroom(&self, micros: i64, headroom: i64) -> Result<i64> {
         let c = self.cfg;
         let mut db = self.db.conn()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some((id, cap)) = self.request {
-            let used: i64 = tx.query_row(
-                "SELECT coalesce(sum(micros),0) FROM usage WHERE request_id=?1",
-                [id],
-                |r| r.get(0),
-            )?;
+            let used = request_spend(&tx, id)?;
             if cap.saturating_sub(used) < micros.saturating_add(headroom) {
                 return Err(Box::new(ResponseIssue(
                     "This request reached its spending limit",
@@ -235,8 +287,8 @@ impl<'a> Model<'a> {
         }
         let at = now();
         let (start, end) = c.period(at);
-        if remaining_budget(&tx, c, bucket, at)? < micros.saturating_add(headroom) {
-            let key = format!("budget-{}-{}", bucket.name(), start);
+        if remaining_budget(&tx, c, at)? < micros.saturating_add(headroom) {
+            let key = format!("budget-private-{start}");
             if tx.execute(
                 "INSERT OR IGNORE INTO notices VALUES(?1,?2)",
                 params![key, now()],
@@ -247,10 +299,7 @@ impl<'a> Model<'a> {
                     c,
                     &key,
                     1,
-                    &format!(
-                        "Helper paused {} API work. Check the configured allocation and Pro credit period.",
-                        bucket.name()
-                    ),
+                    "Helper paused API work. Check the configured allocation and credit period.",
                 )?;
             }
             tx.commit()?;
@@ -258,7 +307,7 @@ impl<'a> Model<'a> {
         }
         tx.execute(
             "INSERT INTO usage(bucket,micros,created,period_end,request_id) VALUES(?1,?2,?3,?4,?5)",
-            params![bucket.name(), micros, at, end, self.request_id()],
+            params!["private", micros, at, end, self.request_id()],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -306,7 +355,22 @@ impl<'a> Model<'a> {
         }
         Ok(())
     }
-    pub async fn research_call(&self, bucket: Bucket, body: Value, hosted: bool) -> Result<Value> {
+    // Avoid asking the controller to plan another paid search when the
+    // remaining budget can only cover synthesis of the existing evidence.
+    pub fn room_for_private_search(&self, controller_bytes: usize) -> Result<bool> {
+        let db = self.db.conn()?;
+        let mut room = remaining_budget(&db, self.cfg, now())?;
+        if let Some((id, cap)) = self.request {
+            room = room.min(cap - request_spend(&db, id)?);
+        }
+        let search = rates(&self.cfg.research_model).ok_or("unsupported search model")?;
+        let hosted =
+            search.reserve_cost(SEARCH_INPUT_RESERVE, SEARCH_OUTPUT) + SEARCH_TOOLS * 10_000;
+        let synthesis = search.reserve_cost(controller_bytes as i64 + 4096, PRIVATE_TEXT_OUTPUT);
+        Ok(room >= hosted + synthesis + 65_000)
+    }
+
+    pub async fn research_call(&self, body: Value, hosted: bool) -> Result<Value> {
         let pricing = rates(body["model"].as_str().unwrap_or_default())
             .ok_or("model has no local pricing ceiling")?;
         let tools = if hosted {
@@ -320,13 +384,12 @@ impl<'a> Model<'a> {
             .as_i64()
             .ok_or("missing research output limit")?;
         let input = if hosted {
-            140_000
+            SEARCH_INPUT_RESERVE
         } else {
             body.to_string().len() as i64 + 4096
         };
         let id = self.reserve_with_headroom(
-            bucket,
-            input * pricing.ceiling_input + output * pricing.ceiling_output + tools * 10_000,
+            pricing.reserve_cost(input, output) + tools * 10_000,
             if hosted { 65_000 } else { 0 },
         )?;
         let result = match self.api.oa("responses", body).await {
@@ -343,22 +406,19 @@ impl<'a> Model<'a> {
             usage["input_tokens"].as_i64(),
             usage["output_tokens"].as_i64(),
         ) {
-            self.charge(
-                id,
-                i * pricing.ceiling_input + o * pricing.ceiling_output + searches * 10_000,
-            )?;
+            self.charge(id, pricing.reserve_cost(i, o) + searches * 10_000)?;
         }
         Ok(result)
     }
 
     pub async fn request(
         &self,
-        bucket: Bucket,
-        model: &str,
+        task: Task,
         prompt: &str,
         input: Value,
         mode: Mode,
     ) -> Result<Value> {
+        let (model, effort) = task.settings(self.cfg);
         let pricing = rates(model).ok_or("model has no local pricing ceiling")?;
         // Responses accepts plain text or an array of typed input items.
         let input = match mode {
@@ -369,20 +429,37 @@ impl<'a> Model<'a> {
                 data => Value::String(data.to_string()),
             },
         };
-        let max_output = if matches!(mode, Mode::Schema(_)) {
-            500
-        } else if matches!(bucket, Bucket::Private) {
-            1800
-        } else {
-            1100
+        let max_output = match &mode {
+            Mode::Schema(_) => PRIVATE_SCHEMA_OUTPUT,
+            _ => PRIVATE_TEXT_OUTPUT,
         };
-        let input_ceiling = if let Mode::Image { text_bytes } = mode {
-            32000 + text_bytes as i64
+        // A byte ceiling is inexpensive for small requests. For long histories
+        // ask the provider to count the actual input, including vision tokens.
+        let bytes = match mode {
+            Mode::Image { text_bytes } => 32000 + text_bytes,
+            _ => input.as_str().unwrap_or_default().len(),
+        } + prompt.len()
+            + 4096;
+        let input_ceiling = if bytes > LONG_INPUT as usize {
+            let count = self
+                .api
+                .oa(
+                    "responses/input_tokens",
+                    json!({"model":model,"input":input,"instructions":prompt}),
+                )
+                .await?;
+            let tokens = count["input_tokens"]
+                .as_i64()
+                .filter(|n| (1..=MAX_INPUT as i64 - 4096).contains(n))
+                .ok_or(ResponseIssue(
+                    "Unable to fit request in the model input limit",
+                ))?;
+            tokens + 4096
         } else {
-            (input.to_string().len() + prompt.len() + 4096) as i64
+            bytes as i64
         };
-        let worst = input_ceiling * pricing.ceiling_input + max_output * pricing.ceiling_output;
-        let mut body = json!({"model":model,"instructions":prompt,"input":input,"store":false,"reasoning":{"effort":"low"},"max_output_tokens":max_output});
+        let worst = pricing.reserve_cost(input_ceiling, max_output);
+        let mut body = json!({"model":model,"instructions":prompt,"input":input,"store":false,"reasoning":{"effort":effort},"max_output_tokens":max_output});
         match mode {
             Mode::Schema(schema) => {
                 body["text"] = json!({"format":{"type":"json_schema","name":"helper_result","schema":schema,"strict":true}})
@@ -392,7 +469,7 @@ impl<'a> Model<'a> {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let id = self.reserve(bucket, worst)?;
+            let id = self.reserve(worst)?;
             match self.api.oa("responses", body.clone()).await {
                 Ok(res) => {
                     let usage = &res["usage"];
@@ -403,7 +480,7 @@ impl<'a> Model<'a> {
                     ) && (0..=2_000_000).contains(&i)
                         && (0..=200_000).contains(&o)
                     {
-                        self.charge(id, i * pricing.ceiling_input + o * pricing.ceiling_output)?;
+                        self.charge(id, pricing.reserve_cost(i, o))?;
                     }
                     check_response_status(&res)?;
                     return Ok(res);
@@ -436,10 +513,7 @@ impl<'a> Model<'a> {
         if self.cfg.transcribe_model != "gpt-transcribe" {
             return Err("unsupported file transcription model".into());
         }
-        let id = self.reserve(
-            Bucket::Private,
-            (duration.max(1) * 50_000).div_euclid(60) + 1000,
-        )?;
+        let id = self.reserve((duration.max(1) * 50_000).div_euclid(60) + 1000)?;
         let res = self
             .api
             .transcribe(&self.cfg.transcribe_model, bytes, format)
@@ -463,16 +537,19 @@ impl<'a> Model<'a> {
             return Ok(None);
         }
         let input = input.to_string();
-        let reservation = self.reserve(Bucket::Private, (input.len() as i64 + 4096).max(1))?;
+        if input.len() > 16_384 {
+            return Ok(None);
+        }
+        let reservation = self.reserve((input.len() as i64 + 4096).max(1))?;
         let choices = [
             ("answer", "Ordinary question, writing or conversation"),
             (
                 "research",
-                "Requires checking public sources, current facts, prices or historical evidence",
+                "Requires checking web sources, current facts, prices or historical evidence",
             ),
             (
                 "draw",
-                "Clearly asks to generate a new image without using a photo reference",
+                "Generate a new image without using a photo reference, including starting over after abandoning an edit",
             ),
             (
                 "draw_reference",
@@ -527,7 +604,7 @@ impl<'a> Model<'a> {
     }
 
     pub async fn speech(&self, text: &str, request: &str) -> Result<String> {
-        let id = self.reserve(Bucket::Private, 100_000)?;
+        let id = self.reserve(100_000)?;
         let value = self.api.oa("chat/completions", json!({
             "model":"gpt-audio-1.5","store":false,"modalities":["text","audio"],"audio":{"voice":"alloy","format":"mp3"},
             "max_completion_tokens":1200,"messages":[
@@ -570,8 +647,24 @@ impl<'a> Model<'a> {
         } else {
             IMAGE_GENERATION_RESERVE_MICRODOLLARS
         };
-        let id = self.reserve(Bucket::Private, worst)?;
-        let result = self.api.image(&self.cfg.image_model, prompt, source).await;
+        let worst = worst
+            * match self.cfg.image_quality.as_str() {
+                "low" => 1,
+                "medium" => 2,
+                "high" => 4,
+                "xhigh" => 8,
+                _ => 16,
+            };
+        let id = self.reserve(worst)?;
+        let result = self
+            .api
+            .image(
+                &self.cfg.image_model,
+                &self.cfg.image_quality,
+                prompt,
+                source,
+            )
+            .await;
         if let Err(err) = &result {
             self.handle_request_failure(id, err.as_ref())?;
         }
@@ -595,18 +688,6 @@ impl<'a> Model<'a> {
         decode_image(encoded)
             .map_err(|_| ResponseIssue("OpenAI returned an invalid or oversized JPEG"))?;
         Ok(encoded.to_owned())
-    }
-    pub async fn moderation(&self, input: &str) -> Result<bool> {
-        let value = self
-            .api
-            .oa(
-                "moderations",
-                json!({"model":self.cfg.moderation_model,"input":input}),
-            )
-            .await?;
-        value["results"][0]["flagged"]
-            .as_bool()
-            .ok_or_else(|| "invalid moderation result".into())
     }
 }
 
@@ -715,39 +796,54 @@ mod tests {
         assert!(missing.incomplete);
     }
     #[test]
-    fn private_allocation_survives_public_spending_and_renews() -> Result<()> {
+    fn long_context_charges_the_whole_call_and_respects_request_limits() {
+        let astra = rates("gpt-6.3-astra").unwrap();
+        assert_eq!(astra.reserve_cost(272000, 2), 272000 * 9 + 90);
+        assert_eq!(astra.reserve_cost(272001, 2), 272001 * 18 + 135);
+        let usage = json!({"input_tokens":272001,"input_tokens_details":{"cached_tokens":1},"output_tokens":2});
+        assert_eq!(
+            estimate_responses(&astra, &usage, 0).nanodollars,
+            272000 * 16000 + 800 + 120000
+        );
+        let mut c = Config::default();
+        assert!(history_limit(&c, false) > 450_000);
+        c.intent_model = c.private_model.clone();
+        assert_eq!(history_limit(&c, false), 272000 - 8192);
+        assert!(history_limit(&c, true) <= history_limit(&c, false));
+        c.private_history_messages = Some(30);
+        assert_eq!(history_limit(&c, false), 272000 - 8192);
+        c.private_history_messages = Some(0);
+        assert_eq!(history_limit(&c, false), 0);
+        c.private_history_messages = None;
+        c.private_model = "gpt-6.2-sol".into();
+        c.intent_model = "gpt-6-luna".into();
+        assert_eq!(history_limit(&c, false), MAX_INPUT - 8192);
+    }
+
+    #[test]
+    fn allocation_renews_and_respects_total_spending() -> Result<()> {
         let db = rusqlite::Connection::open_in_memory()?;
         db.execute_batch(include_str!("schema.sql"))?;
         let c = Config::default();
         let (start, end) = c.period(now());
-        for (bucket, amount) in [("public", 35_000_000), ("classification", 15_000_000)] {
-            db.execute(
-                "INSERT INTO usage(bucket,micros,created,period_end) VALUES(?1,?2,?3,?4)",
-                params![bucket, amount, start, end],
-            )?;
-        }
-        assert_eq!(remaining_budget(&db, &c, Bucket::Public, start)?, 0);
-        assert_eq!(remaining_budget(&db, &c, Bucket::Classification, start)?, 0);
-        assert_eq!(
-            remaining_budget(&db, &c, Bucket::Private, start)?,
-            50_000_000
-        );
+        db.execute(
+            "INSERT INTO usage(bucket,micros,created,period_end) VALUES('legacy',50000000,?1,?2)",
+            params![start, end],
+        )?;
+        assert_eq!(remaining_budget(&db, &c, start)?, 50_000_000);
         db.execute(
             "INSERT INTO notices VALUES(?1,?2)",
             params![format!("credit-{start}"), start],
         )?;
-        assert_eq!(remaining_budget(&db, &c, Bucket::Private, start + 3599)?, 0);
-        assert_eq!(
-            remaining_budget(&db, &c, Bucket::Private, start + 3600)?,
-            50_000_000
-        );
+        assert_eq!(remaining_budget(&db, &c, start + 3599)?, 0);
+        assert_eq!(remaining_budget(&db, &c, start + 3600)?, 50_000_000);
         db.execute(
             "INSERT INTO usage(bucket,micros,created,period_end) VALUES('private',50000000,?1,?2)",
             params![start, end],
         )?;
         db.execute("UPDATE notices SET created=?1", [end - 1])?;
-        assert_eq!(remaining_budget(&db, &c, Bucket::Private, end - 1)?, 0);
-        assert_eq!(remaining_budget(&db, &c, Bucket::Private, end)?, 50_000_000);
+        assert_eq!(remaining_budget(&db, &c, end - 1)?, 0);
+        assert_eq!(remaining_budget(&db, &c, end)?, 50_000_000);
         Ok(())
     }
     #[test]
@@ -758,25 +854,27 @@ mod tests {
             let db = Store::new(dir.join("test.sqlite"))?;
             let config = Config {
                 private_cents: 1,
-                public_cents: 50,
-                classification_cents: 50,
-                public_request_cents: 1,
                 period_start: now() - 5,
                 period_end: now() + 100,
                 ..Config::default()
             };
             let api = Api::new("dummy".into(), "dummy".into())?;
             let model = Model::new(&api, &config, &db);
-            let id = model.reserve(Bucket::Private, 7000)?;
-            assert!(model.reserve(Bucket::Private, 4000).is_err());
+            let id = model.reserve(7000)?;
+            assert!(model.reserve(4000).is_err());
             model.charge(id, 5000)?;
-            assert!(model.reserve(Bucket::Private, 4000).is_ok());
-            assert!(model.reserve(Bucket::Private, 1200).is_err());
-            let classified = Model::new(&api, &config, &db).for_job(42, true);
-            classified.reserve(Bucket::Classification, 7000)?;
-            let searched = Model::new(&api, &config, &db).for_job(42, true);
-            assert!(searched.reserve(Bucket::Public, 4000).is_err());
-            assert!(searched.reserve(Bucket::Public, 3000).is_ok());
+            assert!(model.reserve(4000).is_ok());
+            assert!(model.reserve(1200).is_err());
+            let config = Config {
+                private_request_cents: 1,
+                private_cents: 100,
+                ..config
+            };
+            let first = Model::new(&api, &config, &db).for_job(42);
+            first.reserve(7000)?;
+            let next = Model::new(&api, &config, &db).for_job(42);
+            assert!(next.reserve(4000).is_err());
+            assert!(next.reserve(3000).is_ok());
             Ok(())
         })();
         std::fs::remove_dir_all(dir)?;

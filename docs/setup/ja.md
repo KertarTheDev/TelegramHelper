@@ -1,18 +1,17 @@
 # Helper のセットアップ
 
-[English](../setup.md) · [他の言語](../../README.md#languages) · [Ubuntu v0.2.0](../upgrade-0.2.0.md)
+[English](../setup.md) · [他の言語](../../README.md#languages) · [Ubuntu](../upgrade.md)
 
 Helper は常時稼働の Linux サーバーで Docker Compose を使って動作します。UID の再マッピングを行わない Docker デーモンにアクセスできる非 root アカウントを使用します。Telegram と OpenAI への送信 HTTPS を許可してください。受信側のネットワーク規則は不要です。
 
 ## Telegram ボットの登録
 
 1. BotFather を開いて `/newbot` を送信します。表示名と、末尾が bot の未使用ユーザー名を選びます。まずは専用のテスト用ボットで始めてください。トークンをパスワードマネージャーに保存し、ボットとの個別チャットを開いて `/start` を送信します。 [BotFather](https://t.me/BotFather) [Telegram](https://core.telegram.org/bots/tutorial)
-2. テストチャンネルのディスカッション設定からグループを関連付けます。BotFather で `/setprivacy` を使い、グループのプライバシーモードをオフにします。発言できる一般メンバーとしてボットを追加します。設定変更時にすでに参加していた場合は、いったん削除して追加し直してください。ゲストモードとボット間通信はオフのままにします。 [Telegram](https://core.telegram.org/bots/features#privacy-mode)
 
 ## OpenAI キーの取得
 
 1. API 組織を選択し、予算と請求期間を確認します。サブスクリプションの API クレジットを利用する場合は、ChatGPT の **設定 → 請求** から特典を受け取り、API の請求設定で残高と有効期限を確認します。 [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-2. **Helper** プロジェクトを作成し、**メンバー**からサービスアカウント `helper-bot` を作ります。表示されたプロジェクトキーを保存します。Responses、Moderation、Audio Transcriptions と、`doctor` が使うモデルの読み取りを許可します。利用できる場合は強制適用される 100 米ドルのプロジェクト上限を設定します。 [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. **Helper** プロジェクトを作成し、**メンバー**からサービスアカウント `helper-bot` を作ります。表示されたプロジェクトキーを保存します。Responses、Audio Transcriptions と、`doctor` が使うモデルの読み取りを許可します。利用できる場合は強制適用される 100 米ドルのプロジェクト上限を設定します。 [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
 3. 別途購入したクレジットや自動チャージの有無を確認します。Helper は割り当てられたクレジット枠に対し、推定使用額を計上します。
 
 ## 認証情報を設定して個別チャットを始める
@@ -42,7 +41,7 @@ docker compose build helper
 docker compose run --rm --no-deps helper discover owner
 ```
 
-コンテナは認証情報を `/run/secrets` に読み取り専用でマウントします。表示された確認コードをボットとの個別チャットに送り、表示されたオーナーの数値 ID を設定に入力します。 毎月更新するには `period_start = 0` と `period_end = 0` を設定します。Unix 時刻は固定期間にのみ使います。 IANA タイムゾーン（既定は UTC）を設定し、`public_enabled = false` のままにします。3 つの上限は米セントで、合計は最大 `budget_cents` です。残高が少なければ減らしてください。任意のモデル設定項目は設定例にあります。 [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/) [config.toml](../setup.md#budget-and-upgrade-settings)
+コンテナは認証情報を `/run/secrets` に読み取り専用でマウントします。 表示された確認コードをボットとの個別チャットに送り、表示されたオーナーの数値 ID を設定に入力します。 毎月更新するには `period_start = 0` と `period_end = 0` を設定します。 Unix 時刻は固定期間にのみ使います。 [config.toml](../setup.md#budget-and-upgrade-settings) · `timezone = "UTC"` · `private_cents = 5000`
 
 ```bash
 docker compose run --rm --no-deps helper doctor
@@ -56,17 +55,11 @@ docker compose logs --tail=50 helper
 
 BotFather でボットの個別チャットのトピックを有効にします。メインチャットで質問、写真、音声メッセージを送ると、トピックが自動で作成されます。ボタンでトピックを開き、その中で続けてメッセージを送ると、同じトピックの履歴が使われます。`/help` などのコマンドへの返答は、現在のチャットまたはトピックに届きます。所有者 ID は各トピックで確認されます。トピックが無効なら、ボットはメインチャットを使います。 [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
-`$HELPER_HOME/config.toml` で `private_history_messages = 30` を指定します。0〜30 の範囲で設定でき、0 で無効になります。同じトピックの直前の会話をこの件数まで使います。対象はテキスト、音声の文字起こし、Telegram が配信を確認した実質的な返信です。履歴は新たに処理したメッセージから始まり、7 日で期限切れになります。コマンド、自動通知、予約リマインダーの通知は対象外です。メインチャットの履歴は独立しています。確認済みリマインダーは元のトピック、自動のモデレーション通知はメインチャットに届きます。
-所有者との個別チャットで `/image <description>` を送ると、低画質の 1024×1024 JPEG が 1 枚生成されます。写真を編集するには、キャプションに `/edit <changes>` を付けるか、同じトピック内の写真にこのコマンドで返信します。API プロジェクトで画像生成を有効にし、制限付きキーでは画像生成と編集のエンドポイントを許可します。各返信に OpenAI の概算費用が表示されます。メインの個別チャットに固定されたメッセージに Helper の個人用予算残額が表示されます。
+[`private_history_tokens = 1050000`](../setup.md#models-and-topic-context) · トピックごとに過去7日間の履歴をトークン数で制限します。0 で無効になります。`/status` で推定使用量を確認できます。
+所有者との個別チャットで `/image <description>` を送ると、高画質の 1024×1024 JPEG が 1 枚生成されます。写真を編集するには、キャプションに `/edit <changes>` を付けるか、同じトピック内の写真にこのコマンドで返信します。API プロジェクトで画像生成を有効にし、制限付きキーでは画像生成と編集のエンドポイントを許可します。各返信に OpenAI の概算費用が表示されます。メインの個別チャットに固定されたメッセージに Helper の個人用予算残額が表示されます。
 
-参考画像から新規生成する場合も写真を編集する場合も、キャプションに指示を書くか、写真を送ってから同じトピックで指示します。新規生成は `/image`、編集は `/edit` を使います。参考画像なしで生成するには新しいトピックを開きます。
-`/new`、トピックのボタン、またはテキストや音声で依頼します。Helper は最新情報を調べ、リンク付きで返答します。制限付きキーでは Decisions と Chat Completions を許可してください。キャプションのない写真については同じトピックで質問します。転送された音声は文字起こしの配信後に削除されます。明確なリマインダーはすぐに設定されます。依頼ごとの既定上限は個別が 10 米ドル、公開が 0.50 米ドルです。
-
-## 公開ディスカッションを有効にする
-
-1. Helper を停止して `docker compose run --rm --no-deps helper discover public` を実行します。表示された検証コードをテストチャンネルの投稿として公開します。コードを探す間に更新を消費するので、通常の監視を開始する前に実行し、停止時間を短くしてください。
-2. 表示されたチャンネルとグループの ID を確認し、設定に入力します。`public_enabled = true` に設定し、`doctor` を再実行してサービスを開始します。実際のチャンネルを使う前に、テストグループで通常コメント、入れ子の返信、オーナーのみの承認、引用、個別通知を確認します。
-3. パイロット参加者に自動処理を知らせます。公開の制御には `/pause` と `/resume`、下書きと報告の確認には `/review`、処理や配信の障害の確認には `/status` を使います。公開を一時停止してもモデレーションは続きます。 オーナーの個別チャットも使えます。承認済みの返信は期限切れになったり元のスレッドが編集されたりしない限り、公開再開まで待機します。
+参考画像から新規生成する場合も写真を編集する場合も、キャプションに指示を書くか、写真を送ってから同じトピックで指示します。新規生成は `/image`、編集は `/edit` を使います。 題材と修正内容を引き継ぐには、同じトピックで最初から描き直すよう依頼します。
+`/new`、トピックのボタン、またはテキストや音声で依頼します。 Helper は最新情報を調べ、リンク付きで返答します。 制限付きキーでは Decisions と Chat Completions を許可してください。 キャプションのない写真については同じトピックで質問します。 転送された音声は文字起こしの配信後に削除されます。 明確なリマインダーはすぐに設定されます。
 
 ## 復旧と保守
 

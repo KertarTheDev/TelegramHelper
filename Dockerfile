@@ -1,7 +1,7 @@
 FROM rust:1.100.1-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake git ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock config.example.toml ./
 COPY src src
 RUN cargo build --locked --release
 

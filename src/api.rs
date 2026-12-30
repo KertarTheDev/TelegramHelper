@@ -134,7 +134,13 @@ impl Api {
             .multipart(form);
         telegram_result(response(req).await?)
     }
-    pub async fn image(&self, model: &str, prompt: &str, source: Option<Vec<u8>>) -> Result<Value> {
+    pub async fn image(
+        &self,
+        model: &str,
+        quality: &str,
+        prompt: &str,
+        source: Option<Vec<u8>>,
+    ) -> Result<Value> {
         let mut request = self
             .client
             .post(format!(
@@ -152,7 +158,7 @@ impl Api {
             ("model", model),
             ("prompt", prompt),
             ("size", "1024x1024"),
-            ("quality", "low"),
+            ("quality", quality),
             ("output_format", "jpeg"),
         ];
         if let Some(source) = source {
@@ -204,16 +210,6 @@ impl Api {
         Ok(())
     }
     pub async fn doctor(&self, c: &Config) -> Result<()> {
-        if c.public_enabled {
-            let me = self.tg("getMe", json!({})).await?;
-            let group = self
-                .tg("getChat", json!({"chat_id":c.discussion_id}))
-                .await?;
-            if me["can_read_all_group_messages"] != true || group["linked_chat_id"] != c.channel_id
-            {
-                return Err("check Telegram group privacy and the linked channel IDs".into());
-            }
-        }
         let models = [
             &c.intent_model,
             &c.context_model,
@@ -223,7 +219,6 @@ impl Api {
             &c.image_model,
             &c.transcribe_model,
             &c.extract_model,
-            &c.moderation_model,
         ];
         let mut distinct = std::collections::HashSet::new();
         for model in models {

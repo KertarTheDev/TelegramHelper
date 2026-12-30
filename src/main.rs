@@ -18,9 +18,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 struct Config {
     owner_user_id: i64,
     owner_chat_id: i64,
-    channel_id: i64,
-    discussion_id: i64,
-    public_enabled: bool,
     decisions_enabled: bool,
     timezone: Tz,
     budget_cents: i64,
@@ -29,10 +26,12 @@ struct Config {
     period_end: i64,
     private_cents: i64,
     private_request_cents: i64,
-    public_request_cents: i64,
-    public_cents: i64,
-    classification_cents: i64,
-    private_history_messages: i64,
+    // Older deployments used a message count. Preserve explicit opt-outs.
+    private_history_messages: Option<usize>,
+    private_history_tokens: usize,
+    reasoning_effort: String,
+    routine_effort: String,
+    image_quality: String,
     intent_model: String,
     context_model: String,
     research_model: String,
@@ -41,17 +40,13 @@ struct Config {
     image_model: String,
     transcribe_model: String,
     extract_model: String,
-    moderation_model: String,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             owner_user_id: 0,
             owner_chat_id: 0,
-            channel_id: 0,
-            discussion_id: 0,
-            public_enabled: false,
-            decisions_enabled: true,
+            decisions_enabled: false,
             timezone: chrono_tz::UTC,
             budget_cents: 10000,
             reset_day_utc: 1,
@@ -59,19 +54,19 @@ impl Default for Config {
             period_end: 0,
             private_cents: 5000,
             private_request_cents: 1000,
-            public_request_cents: 50,
-            public_cents: 3500,
-            classification_cents: 1500,
-            private_history_messages: 30,
+            private_history_messages: None,
+            private_history_tokens: model::CONTEXT_WINDOW,
+            reasoning_effort: "medium".into(),
+            routine_effort: "low".into(),
+            image_quality: "high".into(),
             intent_model: "gpt-6-luna".into(),
-            context_model: "gpt-6-luna".into(),
-            research_model: "gpt-6.1-terra".into(),
-            private_model: "gpt-6.2-sol".into(),
-            vision_model: "gpt-6.1-terra".into(),
-            image_model: "gpt-image-2.5-flare".into(),
+            context_model: "gpt-6.3-astra".into(),
+            research_model: "gpt-6.3-astra".into(),
+            private_model: "gpt-6.3-astra".into(),
+            vision_model: "gpt-6.3-astra".into(),
+            image_model: "gpt-image-2.6-sunburst".into(),
             transcribe_model: "gpt-transcribe".into(),
             extract_model: "gpt-6-luna".into(),
-            moderation_model: "omni-moderation-latest".into(),
         }
     }
 }
@@ -93,39 +88,53 @@ impl Config {
         (midnight(start), midnight(start + Months::new(1)))
     }
 
+    fn memory_enabled(&self) -> bool {
+        self.private_history_messages != Some(0) && self.private_history_tokens > 0
+    }
+
     fn validate(&self) -> Result<()> {
         if !model::supports_image_model(&self.image_model) {
             return Err("image_model has no local pricing profile".into());
         }
-        if !(0..=30).contains(&self.private_history_messages) {
-            return Err("private_history_messages must be between 0 and 30".into());
+        if self.private_history_tokens > model::CONTEXT_WINDOW {
+            return Err("private_history_tokens exceeds the model context window".into());
         }
-        if !(1..=2500).contains(&self.private_request_cents)
-            || !(1..=2500).contains(&self.public_request_cents)
+        if ![&self.reasoning_effort, &self.routine_effort]
+            .iter()
+            .all(|effort| matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max"))
         {
+            return Err("invalid reasoning effort".into());
+        }
+        if !matches!(
+            self.image_quality.as_str(),
+            "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
+            return Err("invalid image_quality".into());
+        }
+        for name in [
+            &self.context_model,
+            &self.private_model,
+            &self.extract_model,
+            &self.vision_model,
+            &self.intent_model,
+            &self.research_model,
+        ] {
+            if !model::supports_text_model(name) {
+                return Err("model has no local pricing profile".into());
+            }
+        }
+        if !(1..=2500).contains(&self.private_request_cents) {
             return Err("invalid per-request budget limits".into());
         }
-        let caps = [
-            self.private_cents,
-            self.public_cents,
-            self.classification_cents,
-        ];
         if self.owner_user_id <= 0
             || self.owner_chat_id <= 0
             || !(1..=28).contains(&self.reset_day_utc)
             || ((self.period_start, self.period_end) != (0, 0)
                 && self.period_end <= self.period_start)
             || !(1..=i64::MAX / 10000).contains(&self.budget_cents)
-            || caps.iter().any(|n| !(0..=self.budget_cents).contains(n))
-            || caps.iter().sum::<i64>() > self.budget_cents
-            || (self.public_enabled
-                && (self.channel_id >= 0
-                    || self.discussion_id >= 0
-                    || self.channel_id == self.discussion_id))
+            || !(0..=self.budget_cents).contains(&self.private_cents)
         {
-            return Err(
-                "invalid owner, public chat, credit period, or budget configuration".into(),
-            );
+            return Err("invalid owner, credit period, or budget configuration".into());
         }
         Ok(())
     }
@@ -169,6 +178,11 @@ async fn main() {
 }
 async fn entry() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["migrate-config"] {
+        let raw = fs::read_to_string(path("HELPER_CONFIG", "/etc/helper/config.toml"))?;
+        print!("{}", migrate_config(&raw)?);
+        return Ok(());
+    }
     let discover = args.first().is_some_and(|a| a == "discover");
     let api = api::Api::new(
         secret("telegram_bot_token")?,
@@ -203,7 +217,43 @@ async fn entry() -> Result<()> {
         println!("Telegram and OpenAI checks passed");
         return Ok(());
     }
-    Err("usage: helper [run|doctor|discover owner|discover public]".into())
+    Err("usage: helper [run|doctor|discover owner|migrate-config]".into())
+}
+// Produce a candidate file without touching the running installation. Only
+// deployment settings carry over. Model choices come from this build.
+fn migrate_config(raw: &str) -> Result<String> {
+    let old = raw
+        .parse::<toml::Table>()
+        .map_err(|_| "invalid source config")?;
+    let mut next = include_str!("../config.example.toml").parse::<toml::Table>()?;
+    for key in [
+        "owner_user_id",
+        "owner_chat_id",
+        "timezone",
+        "budget_cents",
+        "private_cents",
+        "private_request_cents",
+        "period_start",
+        "period_end",
+        "reset_day_utc",
+        "private_history_tokens",
+    ] {
+        if let Some(value) = old.get(key) {
+            next.insert(key.into(), value.clone());
+        }
+    }
+    if old
+        .get("private_history_messages")
+        .and_then(toml::Value::as_integer)
+        == Some(0)
+    {
+        next.insert("private_history_tokens".into(), 0.into());
+    }
+    let candidate = toml::to_string(&next)?;
+    toml::from_str::<Config>(&candidate)
+        .map_err(|_| "invalid migrated configuration")?
+        .validate()?;
+    Ok(candidate)
 }
 fn load_config() -> Result<Config> {
     let raw = fs::read_to_string(path("HELPER_CONFIG", "/etc/helper/config.toml"))?;
@@ -212,17 +262,42 @@ fn load_config() -> Result<Config> {
     Ok(cfg)
 }
 
-fn fingerprint(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    {
-        use base64::Engine;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()))
-    }
-}
-
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn upgrade_preserves_operator_settings_and_refreshes_models() -> Result<()> {
+        let old = r#"
+owner_user_id=45
+owner_chat_id=56
+timezone="Europe/Moscow"
+private_cents=4300
+private_request_cents=800
+reset_day_utc=26
+private_history_messages=30
+private_model="gpt-6.2-sol"
+research_model="gpt-6.1-terra"
+decisions_enabled=true
+retired_option=true
+"#;
+        let next = migrate_config(old)?;
+        let c: Config = toml::from_str(&next)?;
+        assert_eq!(
+            (c.owner_user_id, c.owner_chat_id, c.reset_day_utc),
+            (45, 56, 26)
+        );
+        assert_eq!((c.private_cents, c.private_request_cents), (4300, 800));
+        assert_eq!(c.timezone, chrono_tz::Europe::Moscow);
+        assert_eq!(c.private_model, "gpt-6.3-astra");
+        assert_eq!(c.research_model, c.private_model);
+        assert!(!c.decisions_enabled && c.memory_enabled());
+        assert!(!next.contains("retired_option"));
+        let disabled: Config =
+            toml::from_str(&migrate_config(&old.replace("messages=30", "messages=0"))?)?;
+        assert!(!disabled.memory_enabled());
+        Ok(())
+    }
 
     #[test]
     fn monthly_budget_rolls_over_and_validates_allocations() {
@@ -236,8 +311,12 @@ mod budget_tests {
         for cfg in [&c, &example] {
             assert_eq!(cfg.budget_cents, 10000);
             assert_eq!(cfg.private_cents, 5000);
-            assert_eq!(cfg.public_cents + cfg.classification_cents, 5000);
-            assert!(cfg.private_history_messages >= 25);
+            assert_eq!(cfg.private_history_tokens, 1_050_000);
+            assert_eq!(cfg.private_model, "gpt-6.3-astra");
+            assert_eq!(cfg.reasoning_effort, "medium");
+            assert_eq!(cfg.routine_effort, "low");
+            assert_eq!(cfg.intent_model, "gpt-6-luna");
+            assert_eq!(cfg.extract_model, "gpt-6-luna");
         }
         let stamp = |date: &str| {
             chrono::DateTime::parse_from_rfc3339(date)
@@ -249,7 +328,7 @@ mod budget_tests {
         assert_eq!(c.period(march).0, march);
         c.reset_day_utc = 14;
         assert_eq!(c.period(march).0, stamp("2028-02-14T00:00:00Z"));
-        c.budget_cents = 9999;
+        c.budget_cents = 4999;
         assert!(c.validate().is_err());
     }
 }

@@ -1,6 +1,6 @@
-# Upgrade an existing Ubuntu Compose installation to v0.2.0
+# Upgrade an existing Ubuntu Compose installation
 
-Use the same Ubuntu account, Git checkout, Compose project and shell settings as the running service. These commands assume the standard [setup](setup.md) and a running Helper container. Keep the same Bash session throughout. Stop at the first unexpected result. Keep backups outside the checkout. The existing Telegram token and OpenAI key stay on the server. No GitHub token is needed to download a public release.
+Use the same Ubuntu account, Git checkout, Compose project and shell settings as the running service. These commands assume the standard [setup](setup.md) and a running Helper container. Keep the same Bash session throughout. Stop at the first unexpected result. Keep backups outside the checkout. The existing Telegram token and OpenAI key stay on the server.
 
 ## 1. Identify the active installation
 
@@ -29,8 +29,8 @@ git rev-parse HEAD > "$BACKUP/commit"
 cp -p "$HELPER_HOME/config.toml" "$BACKUP/config.toml"
 docker inspect --format '{{.Config.Image}}' "$CID" > "$BACKUP/image-name"
 docker image tag "$(docker inspect --format '{{.Image}}' "$CID")" "helper-rollback:${BACKUP##*/}"
-git fetch origin tag v0.2.0
-git switch --detach v0.2.0
+git fetch origin main
+git switch --detach origin/main
 docker compose build helper
 ```
 
@@ -39,24 +39,15 @@ Save the printed backup path. The old container keeps running during the build. 
 ## 3. Prepare and check the new settings
 
 ```bash
-cp "$BACKUP/config.toml" "$BACKUP/next.toml"
-nano "$BACKUP/next.toml"
+docker compose run --rm -T --no-deps helper migrate-config > "$BACKUP/next.toml" &&
+  diff -u "$BACKUP/config.toml" "$BACKUP/next.toml"
 ```
 
-Change existing keys in place and add missing keys once, at the top level. Preserve IDs, timezone, public mode, model settings and per-request caps. The settings below give private requests US$50, public drafting US$35 and classification US$15 per month. Choose the actual UTC renewal day from 1 through 28. Day 1 means the first of the month. Verify available credits before enabling automatic renewal. Retain explicit start and end timestamps for a fixed grant.
+The command reads the mounted configuration without polling Telegram or opening SQLite. It writes a new candidate with current model choices and effort settings. It preserves owner IDs, time zone, spending caps, dates, renewal day and explicit memory opt-outs. It removes obsolete options and resets custom model overrides. Review the diff locally. Exit status 1 from `diff` means the files differ. Stop if migration failed or the candidate file is empty.
 
-```toml
-budget_cents = 10000
-private_cents = 5000
-public_cents = 3500
-classification_cents = 1500
-period_start = 0
-period_end = 0
-reset_day_utc = 1
-private_history_messages = 30
-```
+Check the [model and budget settings](setup.md#models-and-topic-context) before continuing. Leave fixed grant dates in place if applicable. For recurring monthly renewal set both period timestamps to zero and verify `reset_day_utc`. Edit the candidate with `nano "$BACKUP/next.toml"` if needed.
 
-Save with Ctrl+O, Enter, Ctrl+X. Validate the staged file. The doctor command checks Telegram and OpenAI access without starting another poller.
+Run the checks against the candidate file while the current bot is running.
 
 ```bash
 docker compose run --rm --no-deps \
@@ -68,7 +59,7 @@ Continue only after **Telegram and OpenAI checks passed**.
 
 ## 4. Back up SQLite and switch versions
 
-Wait for any active replies to finish. The following commands stop the poller before copying the entire data directory, including any SQLite WAL and SHM files. If the copy fails, the previous container can be restarted with `docker compose start helper` before changing the configuration.
+Wait for any active replies to finish. The following commands stop the poller before copying the entire data directory, including any SQLite WAL and SHM files. If the copy fails, the previous container can be restarted with `docker compose start helper` before changing the configuration. The first start upgrades the schema to version 5, removes retired tables and cancels obsolete queued work. The old binary cannot open this schema. Keep the full backup.
 
 ```bash
 docker compose stop helper &&
@@ -83,10 +74,12 @@ Check for one running container and the startup message. In the owner DM, send `
 
 ## Roll back if needed
 
-Use the same shell or restore the environment variables and set `BACKUP` to the saved directory. For an upgrade from the preceding 0.1.0 main revision, the database schema is unchanged. Keep current data to preserve updates and delivery decisions.
+Use the same shell and backup directory. Stop before rolling back if new work has been delivered. Restoring the earlier snapshot can replay updates or lose newly scheduled reminders. Reconcile any intervening activity first. These commands preserve the newer data separately.
 
 ```bash
 docker compose stop helper &&
+  mv "$HELPER_HOME/data" "$BACKUP/data-after-upgrade" &&
+  cp -a "$BACKUP/data" "$HELPER_HOME/data" &&
   git switch --detach "$(cat "$BACKUP/commit")" &&
   docker image tag "helper-rollback:${BACKUP##*/}" "$(cat "$BACKUP/image-name")" &&
   install -m 600 "$BACKUP/config.toml" "$HELPER_HOME/config.toml" &&
@@ -94,4 +87,4 @@ docker compose stop helper &&
 docker compose logs --tail=50 helper
 ```
 
-An old expired grant may pause paid work again. Keep the backup private. Restoring the database snapshot can replay updates and lose newer decisions. Only restore a matched database file set after stopping Helper and reconciling subsequent deliveries.
+Keep the backup private and remove it after verifying the installation and completing the rollback window.
