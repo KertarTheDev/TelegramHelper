@@ -4,17 +4,27 @@
 
 TelegramHelper is a self-hosted Telegram bot written in Rust. It helps the owner
 research questions, identify objects in photos, turn voice messages into notes,
-and schedule confirmed reminders. It can also draft replies and flag comments
+and schedule reminders. It can also draft replies and flag comments
 in a public channel’s linked discussion group.
 
 ## What it does
 
 - **Owner’s DM.** Ask a question, send a photo, or record a voice note. The bot
   can search the web and cite sources when current information is needed. It
-  asks you to confirm a reminder before scheduling it.
+  schedules clear reminders immediately and asks about missing details. Voice
+  messages are deleted after Telegram confirms transcript delivery. Use
+  `/status` to check the topic’s memory window and remaining private budget.
 - **Public discussion.** The bot drafts short answers in the language of the comment.
   Every public reply requires the owner’s approval. Moderation alerts go to the
   owner privately.
+
+## Upgrading to 0.2.0
+
+Follow the [Ubuntu upgrade and rollback guide](docs/upgrade-0.2.0.md). Review the [budget and history settings](docs/setup.md#budget-and-upgrade-settings)
+before restarting. Existing fixed grant dates stay in effect. For monthly renewal,
+set both timestamps to zero and select your UTC renewal day. The new defaults
+allocate US$50 of US$100 per month to private work and keep up to 30 previous
+messages per topic.
 
 ## Get started
 

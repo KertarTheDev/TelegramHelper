@@ -12,7 +12,7 @@ Helper chạy bằng Docker Compose trên máy chủ Linux luôn bật. Dùng t�
 ## Lấy khóa OpenAI
 
 1. Chọn tổ chức API và kiểm tra ngân sách, kỳ thanh toán. Nếu dùng tín dụng từ gói đăng ký, nhận quyền lợi qua ChatGPT **Cài đặt → Thanh toán**, rồi kiểm tra số dư và ngày hết hạn trong phần thanh toán API. [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-2. Tạo dự án **Helper** và tài khoản dịch vụ `helper-bot` trong **Thành viên**. Lưu khóa dự án khi được hiển thị. Cho phép Responses, Moderation, Audio Transcriptions và quyền đọc mô hình cho `doctor`. Nếu có tùy chọn, bật giới hạn cứng 25 USD cho dự án. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. Tạo dự án **Helper** và tài khoản dịch vụ `helper-bot` trong **Thành viên**. Lưu khóa dự án khi được hiển thị. Cho phép Responses, Moderation, Audio Transcriptions và quyền đọc mô hình cho `doctor`. Nếu có tùy chọn, bật giới hạn cứng 100 USD cho dự án. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
 3. Kiểm tra xem tổ chức có mua tín dụng riêng hoặc bật tự động nạp tiền hay không. Helper hạch toán chi phí ước tính của chính nó trong phần tín dụng được phân bổ.
 
 ## Cung cấp thông tin xác thực và khởi chạy riêng tư
@@ -42,7 +42,7 @@ docker compose build helper
 docker compose run --rm --no-deps helper discover owner
 ```
 
-Bộ chứa gắn thông tin xác thực chỉ đọc tại `/run/secrets`. Gửi mã xác minh vào cuộc trò chuyện riêng với bot rồi nhập các ID dạng số của chủ sở hữu vào cấu hình. Dùng giây Unix cho `period_start` và `period_end` theo kỳ đã xác minh, chọn múi giờ IANA (mặc định UTC) và giữ `public_enabled = false`. Ba khoản ngân sách tính bằng cent Mỹ, tổng cộng tối đa 2.500. Giảm chúng nếu số dư thấp hơn. Dùng các trường trong cấu hình mẫu để đổi mô hình nếu cần. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+Bộ chứa gắn thông tin xác thực chỉ đọc tại `/run/secrets`. Gửi mã xác minh vào cuộc trò chuyện riêng với bot rồi nhập các ID dạng số của chủ sở hữu vào cấu hình. Để gia hạn hằng tháng, đặt `period_start = 0` và `period_end = 0`. Chỉ dùng thời gian Unix cho kỳ cố định. Chọn múi giờ IANA (mặc định UTC) và giữ `public_enabled = false`. Ba khoản ngân sách tính bằng cent Mỹ, tổng cộng tối đa `budget_cents`. Giảm chúng nếu số dư thấp hơn. Dùng các trường trong cấu hình mẫu để đổi mô hình nếu cần. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/) [config.toml](../setup.md#budget-and-upgrade-settings)
 
 ```bash
 docker compose run --rm --no-deps helper doctor
@@ -56,7 +56,7 @@ Gửi câu hỏi văn bản, ảnh và tin nhắn thoại. Lên lịch lời nh�
 
 Bật chủ đề riêng tư của bot trong BotFather. Gửi câu hỏi, ảnh hoặc tin nhắn thoại trong cuộc trò chuyện chính để tự động tạo chủ đề. Dùng nút để mở chủ đề và gửi các tin nhắn tiếp theo ở đó để dùng lịch sử của chủ đề ấy. Các lệnh như `/help` trả lời trong cuộc trò chuyện hoặc chủ đề hiện tại. ID chủ sở hữu được kiểm tra ở mọi chủ đề. Khi tắt chủ đề, bot dùng cuộc trò chuyện chính. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
-Đặt `private_history_messages = 10` trong `$HELPER_HOME/config.toml`. Giá trị hợp lệ là 0–30, trong đó 0 tắt lịch sử. Helper dùng tối đa số tin nhắn trước đó trong cùng chủ đề, gồm văn bản, bản chép lời và phản hồi có nội dung mà Telegram đã xác nhận gửi thành công. Lịch sử bắt đầu từ tin nhắn mới được xử lý và hết hạn sau bảy ngày. Lệnh, cảnh báo tự động và thông báo nhắc việc không được tính. Cuộc trò chuyện chính có lịch sử riêng. Lời nhắc đã duyệt đến chủ đề gốc, còn cảnh báo kiểm duyệt tự động đến cuộc trò chuyện chính.
+Đặt `private_history_messages = 30` trong `$HELPER_HOME/config.toml`. Giá trị hợp lệ là 0–30, trong đó 0 tắt lịch sử. Helper dùng tối đa số tin nhắn trước đó trong cùng chủ đề, gồm văn bản, bản chép lời và phản hồi có nội dung mà Telegram đã xác nhận gửi thành công. Lịch sử bắt đầu từ tin nhắn mới được xử lý và hết hạn sau bảy ngày. Lệnh, cảnh báo tự động và thông báo nhắc việc không được tính. Cuộc trò chuyện chính có lịch sử riêng. Lời nhắc đã duyệt đến chủ đề gốc, còn cảnh báo kiểm duyệt tự động đến cuộc trò chuyện chính.
 Trong cuộc trò chuyện riêng của chủ sở hữu, gửi `/image <description>` để tạo một JPEG 1024×1024 chất lượng thấp. Để chỉnh sửa, gửi ảnh với chú thích `/edit <changes>` hoặc dùng lệnh đó để trả lời một ảnh trong cùng chủ đề. Bật tạo ảnh trong dự án API và cấp quyền cho các điểm cuối tạo và chỉnh sửa ảnh nếu khóa bị giới hạn. Mỗi phản hồi hiển thị chi phí OpenAI ước tính. Tin nhắn ghim trong cuộc trò chuyện riêng chính hiển thị ngân sách riêng còn lại của Helper.
 
 Để tạo ảnh theo mẫu hoặc chỉnh sửa, ghi hướng dẫn trong chú thích hoặc gửi ảnh trước rồi nhắn hướng dẫn trong cùng chủ đề. Dùng `/image` để tạo và `/edit` để chỉnh sửa. Mở chủ đề mới để tạo từ đầu.

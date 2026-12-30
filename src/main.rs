@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod formatting;
 mod model;
 mod research;
 mod store;
@@ -22,6 +23,8 @@ struct Config {
     public_enabled: bool,
     decisions_enabled: bool,
     timezone: Tz,
+    budget_cents: i64,
+    reset_day_utc: u32,
     period_start: i64,
     period_end: i64,
     private_cents: i64,
@@ -50,14 +53,16 @@ impl Default for Config {
             public_enabled: false,
             decisions_enabled: true,
             timezone: chrono_tz::UTC,
+            budget_cents: 10000,
+            reset_day_utc: 1,
             period_start: 0,
             period_end: 0,
-            private_cents: 1500,
+            private_cents: 5000,
             private_request_cents: 1000,
             public_request_cents: 50,
-            public_cents: 700,
-            classification_cents: 300,
-            private_history_messages: 10,
+            public_cents: 3500,
+            classification_cents: 1500,
+            private_history_messages: 30,
             intent_model: "gpt-6-luna".into(),
             context_model: "gpt-6-luna".into(),
             research_model: "gpt-6.1-terra".into(),
@@ -71,6 +76,23 @@ impl Default for Config {
     }
 }
 impl Config {
+    // Explicit timestamps preserve fixed grants for existing deployments.
+    fn period(&self, at: i64) -> (i64, i64) {
+        use chrono::{Datelike, Months};
+        if (self.period_start, self.period_end) != (0, 0) {
+            return (self.period_start, self.period_end);
+        }
+        let date = chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .date_naive();
+        let mut start = date.with_day(self.reset_day_utc).unwrap();
+        if date < start {
+            start = start.checked_sub_months(Months::new(1)).unwrap();
+        }
+        let midnight = |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        (midnight(start), midnight(start + Months::new(1)))
+    }
+
     fn validate(&self) -> Result<()> {
         if !model::supports_image_model(&self.image_model) {
             return Err("image_model has no local pricing profile".into());
@@ -90,9 +112,12 @@ impl Config {
         ];
         if self.owner_user_id <= 0
             || self.owner_chat_id <= 0
-            || self.period_end <= self.period_start
-            || caps.iter().any(|n| !(0..=2500).contains(n))
-            || caps.iter().sum::<i64>() > 2500
+            || !(1..=28).contains(&self.reset_day_utc)
+            || ((self.period_start, self.period_end) != (0, 0)
+                && self.period_end <= self.period_start)
+            || !(1..=i64::MAX / 10000).contains(&self.budget_cents)
+            || caps.iter().any(|n| !(0..=self.budget_cents).contains(n))
+            || caps.iter().sum::<i64>() > self.budget_cents
             || (self.public_enabled
                 && (self.channel_id >= 0
                     || self.discussion_id >= 0
@@ -192,5 +217,39 @@ fn fingerprint(text: &str) -> String {
     {
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn monthly_budget_rolls_over_and_validates_allocations() {
+        let mut c = Config {
+            owner_chat_id: 1,
+            owner_user_id: 1,
+            ..Config::default()
+        };
+        c.validate().unwrap();
+        let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        for cfg in [&c, &example] {
+            assert_eq!(cfg.budget_cents, 10000);
+            assert_eq!(cfg.private_cents, 5000);
+            assert_eq!(cfg.public_cents + cfg.classification_cents, 5000);
+            assert!(cfg.private_history_messages >= 25);
+        }
+        let stamp = |date: &str| {
+            chrono::DateTime::parse_from_rfc3339(date)
+                .unwrap()
+                .timestamp()
+        };
+        let march = stamp("2028-03-01T00:00:00Z");
+        assert_eq!(c.period(march - 1), (stamp("2028-02-01T00:00:00Z"), march));
+        assert_eq!(c.period(march).0, march);
+        c.reset_day_utc = 14;
+        assert_eq!(c.period(march).0, stamp("2028-02-14T00:00:00Z"));
+        c.budget_cents = 9999;
+        assert!(c.validate().is_err());
     }
 }

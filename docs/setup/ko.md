@@ -12,7 +12,7 @@ Helper는 상시 가동 Linux 서버에서 Docker Compose로 실행합니다. UI
 ## OpenAI 키 발급
 
 1. API 조직을 선택하고 예산과 결제 기간을 확인하세요. 구독 크레딧을 사용한다면 ChatGPT **설정 → 결제**에서 혜택을 신청하고 API 결제 페이지에서 잔액과 만료일을 확인하세요. [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-2. **Helper** 프로젝트를 만들고 **멤버** 설정에서 `helper-bot` 서비스 계정을 만드세요. 표시된 프로젝트 키를 저장하세요. Responses, Moderation, Audio Transcriptions와 `doctor`에 필요한 모델 읽기를 허용하세요. 설정할 수 있다면 프로젝트에 미화 25달러 상한을 적용하세요. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. **Helper** 프로젝트를 만들고 **멤버** 설정에서 `helper-bot` 서비스 계정을 만드세요. 표시된 프로젝트 키를 저장하세요. Responses, Moderation, Audio Transcriptions와 `doctor`에 필요한 모델 읽기를 허용하세요. 설정할 수 있다면 프로젝트에 미화 100달러 상한을 적용하세요. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
 3. 조직에 별도 구매 크레딧이나 자동 충전이 있는지 확인하세요. Helper는 할당된 크레딧 중 자체 예상 사용액을 관리합니다.
 
 ## 자격 증명을 제공하고 개인 채팅 시작
@@ -42,7 +42,7 @@ docker compose build helper
 docker compose run --rm --no-deps helper discover owner
 ```
 
-컨테이너는 자격 증명을 `/run/secrets`에 읽기 전용으로 마운트합니다. 표시된 확인 코드를 봇 개인 채팅으로 보내고, 출력된 소유자의 숫자 ID를 설정에 입력하세요. 확인한 크레딧 기간을 Unix 초 단위로 `period_start`와 `period_end`에 입력하고, IANA 시간대를 설정하세요(기본값 UTC). `public_enabled = false`는 유지하세요. 세 할당은 미국 센트 단위이며 총 2,500센트까지입니다. 잔액이 더 적으면 낮추세요. 선택 사항인 모델 필드는 설정 예시에 나옵니다. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+컨테이너는 자격 증명을 `/run/secrets`에 읽기 전용으로 마운트합니다. 표시된 확인 코드를 봇 개인 채팅으로 보내고, 출력된 소유자의 숫자 ID를 설정에 입력하세요. 매월 갱신하려면 `period_start = 0` 및 `period_end = 0`으로 설정하세요. 고정 기간에만 Unix 시간을 사용하세요. IANA 시간대를 설정하세요(기본값 UTC). `public_enabled = false`는 유지하세요. 세 할당은 미국 센트 단위이며 총 `budget_cents`센트까지입니다. 잔액이 더 적으면 낮추세요. 선택 사항인 모델 필드는 설정 예시에 나옵니다. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/) [config.toml](../setup.md#budget-and-upgrade-settings)
 
 ```bash
 docker compose run --rm --no-deps helper doctor
@@ -56,7 +56,7 @@ docker compose logs --tail=50 helper
 
 BotFather에서 봇의 개인 채팅 토픽을 활성화하세요. 봇의 기본 채팅에서 질문, 사진 또는 음성 메시지를 보내면 토픽이 자동으로 생성됩니다. 버튼으로 토픽을 열고 그 안에서 후속 메시지를 보내면 해당 토픽의 기록을 사용합니다. `/help` 같은 명령은 현재 채팅이나 토픽에서 응답합니다. 모든 토픽에서 소유자 ID를 확인합니다. 토픽이 꺼져 있으면 봇은 기본 채팅을 사용합니다. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
-`$HELPER_HOME/config.toml`에서 `private_history_messages = 10`을 설정하세요. 허용 범위는 0~30이며 0은 기록을 끕니다. Helper는 같은 토픽에서 이전 메시지를 해당 개수까지 사용합니다. 텍스트, 음성 전사, Telegram이 배달을 확인한 실제 답변이 포함됩니다. 새로 처리한 메시지부터 기록되며 7일 뒤 만료됩니다. 명령, 자동 경고, 예약 알림 통지는 포함되지 않습니다. 기본 채팅에는 독립적인 기록이 있습니다. 확인된 알림은 원래 토픽으로, 자동 운영 경고는 기본 채팅으로 전송됩니다.
+`$HELPER_HOME/config.toml`에서 `private_history_messages = 30`을 설정하세요. 허용 범위는 0~30이며 0은 기록을 끕니다. Helper는 같은 토픽에서 이전 메시지를 해당 개수까지 사용합니다. 텍스트, 음성 전사, Telegram이 배달을 확인한 실제 답변이 포함됩니다. 새로 처리한 메시지부터 기록되며 7일 뒤 만료됩니다. 명령, 자동 경고, 예약 알림 통지는 포함되지 않습니다. 기본 채팅에는 독립적인 기록이 있습니다. 확인된 알림은 원래 토픽으로, 자동 운영 경고는 기본 채팅으로 전송됩니다.
 소유자 개인 채팅에서 `/image <description>`을 보내면 저화질 1024×1024 JPEG 한 장이 만들어집니다. 사진을 편집하려면 캡션에 `/edit <changes>`를 넣거나 같은 토픽의 사진에 해당 명령으로 답장하세요. API 프로젝트에서 이미지 생성을 켜고 제한된 키라면 이미지 생성 및 편집 엔드포인트를 허용하세요. 각 답변에 예상 OpenAI 비용이 표시됩니다. 기본 개인 채팅의 고정 메시지에서 Helper 개인 예산 잔액을 볼 수 있습니다.
 
 참조 이미지로 생성하거나 사진을 편집하려면 캡션에 지시를 넣거나 사진을 먼저 보내고 같은 토픽에서 지시하세요. 생성은 `/image`, 편집은 `/edit`를 사용하세요. 참조 없이 생성하려면 새 토픽을 여세요.

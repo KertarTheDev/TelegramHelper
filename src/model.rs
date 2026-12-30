@@ -61,28 +61,31 @@ impl Bucket {
     }
 }
 
-fn remaining_budget(db: &rusqlite::Connection, c: &Config, bucket: Bucket) -> Result<i64> {
-    if !(c.period_start..c.period_end).contains(&now()) {
+fn remaining_budget(db: &rusqlite::Connection, c: &Config, bucket: Bucket, at: i64) -> Result<i64> {
+    let (start, end) = c.period(at);
+    if !(start..end).contains(&at) {
         return Ok(0);
     }
     let blocked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM notices WHERE key=?1)",
-        [format!("credit-{}", c.period_start)],
+        "SELECT EXISTS(SELECT 1 FROM notices WHERE key=?1 AND created>?2)",
+        params![format!("credit-{start}"), at - 3600],
         |r| r.get(0),
     )?;
     if blocked {
         return Ok(0);
     }
-    let used: i64 = db.query_row(
-        "SELECT coalesce(sum(micros),0) FROM usage WHERE bucket=?1 AND created>=?2 AND created<?3",
-        params![bucket.name(), c.period_start, c.period_end],
-        |r| r.get(0),
+    let (used,total):(i64,i64) = db.query_row(
+        "SELECT coalesce(sum(micros) FILTER(WHERE bucket=?1),0),coalesce(sum(micros),0) FROM usage WHERE created>=?2 AND created<?3",
+        params![bucket.name(), start,end],
+        |r| Ok((r.get(0)?,r.get(1)?)),
     )?;
-    Ok((bucket.cents(c) * 10_000).saturating_sub(used).max(0))
+    Ok((bucket.cents(c) * 10_000 - used)
+        .min(c.budget_cents * 10_000 - total)
+        .max(0))
 }
 
 pub fn private_budget_remaining(db: &Store, c: &Config) -> Result<i64> {
-    remaining_budget(&db.conn()?, c, Bucket::Private)
+    remaining_budget(&db.conn()?, c, Bucket::Private, now())
 }
 pub struct Model<'a> {
     pub api: &'a Api,
@@ -208,7 +211,7 @@ impl<'a> Model<'a> {
                 ..CreditEstimate::default()
             });
         }
-        self.provider_error(err)
+        self.provider_error(id, err)
     }
     fn reserve(&self, bucket: Bucket, micros: i64) -> Result<i64> {
         self.reserve_with_headroom(bucket, micros, 0)
@@ -230,8 +233,10 @@ impl<'a> Model<'a> {
                 )));
             }
         }
-        if remaining_budget(&tx, c, bucket)? < micros.saturating_add(headroom) {
-            let key = format!("budget-{}-{}", bucket.name(), c.period_start);
+        let at = now();
+        let (start, end) = c.period(at);
+        if remaining_budget(&tx, c, bucket, at)? < micros.saturating_add(headroom) {
+            let key = format!("budget-{}-{}", bucket.name(), start);
             if tx.execute(
                 "INSERT OR IGNORE INTO notices VALUES(?1,?2)",
                 params![key, now()],
@@ -253,13 +258,7 @@ impl<'a> Model<'a> {
         }
         tx.execute(
             "INSERT INTO usage(bucket,micros,created,period_end,request_id) VALUES(?1,?2,?3,?4,?5)",
-            params![
-                bucket.name(),
-                micros,
-                now(),
-                c.period_end,
-                self.request_id()
-            ],
+            params![bucket.name(), micros, at, end, self.request_id()],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -272,14 +271,20 @@ impl<'a> Model<'a> {
         )?;
         Ok(())
     }
-    fn provider_error(&self, err: &(dyn std::error::Error + Send + Sync + 'static)) -> Result<()> {
+    fn provider_error(
+        &self,
+        id: i64,
+        err: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> Result<()> {
         if err
             .downcast_ref::<Failure>()
             .is_some_and(|f| f.code == "API credit exhausted")
         {
             let mut db = self.db.conn()?;
             let tx = db.transaction()?;
-            let key = format!("credit-{}", self.cfg.period_start);
+            let reserved_at =
+                tx.query_row("SELECT created FROM usage WHERE id=?1", [id], |r| r.get(0))?;
+            let key = format!("credit-{}", self.cfg.period(reserved_at).0);
             if tx.execute(
                 "INSERT OR IGNORE INTO notices VALUES(?1,?2)",
                 params![key, now()],
@@ -290,9 +295,13 @@ impl<'a> Model<'a> {
                     self.cfg,
                     &key,
                     1,
-                    "OpenAI rejected requests for credit or spend limits. Confirm the grant and configure the next credit period before resuming paid work.",
+                    "OpenAI rejected requests for credit or spend limits. Check billing. Helper will allow another request after one hour or at renewal.",
                 )?;
             }
+            tx.execute(
+                "UPDATE notices SET created=?2 WHERE key=?1",
+                params![key, now()],
+            )?;
             tx.commit()?;
         }
         Ok(())
@@ -704,6 +713,42 @@ mod tests {
         let missing = estimate_responses(&pricing, &Value::Null, search_calls(&response));
         assert_eq!(missing.nanodollars, SEARCH_NANODOLLARS);
         assert!(missing.incomplete);
+    }
+    #[test]
+    fn private_allocation_survives_public_spending_and_renews() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        let c = Config::default();
+        let (start, end) = c.period(now());
+        for (bucket, amount) in [("public", 35_000_000), ("classification", 15_000_000)] {
+            db.execute(
+                "INSERT INTO usage(bucket,micros,created,period_end) VALUES(?1,?2,?3,?4)",
+                params![bucket, amount, start, end],
+            )?;
+        }
+        assert_eq!(remaining_budget(&db, &c, Bucket::Public, start)?, 0);
+        assert_eq!(remaining_budget(&db, &c, Bucket::Classification, start)?, 0);
+        assert_eq!(
+            remaining_budget(&db, &c, Bucket::Private, start)?,
+            50_000_000
+        );
+        db.execute(
+            "INSERT INTO notices VALUES(?1,?2)",
+            params![format!("credit-{start}"), start],
+        )?;
+        assert_eq!(remaining_budget(&db, &c, Bucket::Private, start + 3599)?, 0);
+        assert_eq!(
+            remaining_budget(&db, &c, Bucket::Private, start + 3600)?,
+            50_000_000
+        );
+        db.execute(
+            "INSERT INTO usage(bucket,micros,created,period_end) VALUES('private',50000000,?1,?2)",
+            params![start, end],
+        )?;
+        db.execute("UPDATE notices SET created=?1", [end - 1])?;
+        assert_eq!(remaining_budget(&db, &c, Bucket::Private, end - 1)?, 0);
+        assert_eq!(remaining_budget(&db, &c, Bucket::Private, end)?, 50_000_000);
+        Ok(())
     }
     #[test]
     fn budget_reservations_persist_and_hold_capacity() -> Result<()> {

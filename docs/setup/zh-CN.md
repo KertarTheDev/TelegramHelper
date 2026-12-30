@@ -12,7 +12,7 @@ Helper 通过 Docker Compose 在持续运行的 Linux 服务器上运行。请�
 ## 获取 OpenAI 密钥
 
 1. 选择 API 组织，确认可用预算和计费周期。如果使用订阅附带的 API 额度，请在 ChatGPT **设置 → 账单**领取权益，再到 API 账单确认余额和到期时间。 [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-2. 创建 **Helper** 项目，在**成员**中创建名为 `helper-bot` 的服务账户。保存显示的项目密钥。允许访问 Responses、Moderation、Audio Transcriptions，以及 `doctor` 所需的模型读取。若支持，请为项目设置强制执行的 25 美元上限。 [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. 创建 **Helper** 项目，在**成员**中创建名为 `helper-bot` 的服务账户。保存显示的项目密钥。允许访问 Responses、Moderation、Audio Transcriptions，以及 `doctor` 所需的模型读取。若支持，请为项目设置强制执行的 100 美元上限。 [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
 3. 检查组织是否单独购买额度或开启自动充值。Helper 记录自己的预估用量，并按分配给它的额度核算。
 
 ## 配置凭据并启动私聊
@@ -42,7 +42,7 @@ docker compose build helper
 docker compose run --rm --no-deps helper discover owner
 ```
 
-容器将凭据以只读方式挂载到 `/run/secrets`。把验证口令发送到机器人私聊，将显示的所有者数字 ID 填入配置。按已确认的额度周期使用 Unix 秒数填写 `period_start` 和 `period_end`，设置 IANA 时区（默认 UTC），并保留 `public_enabled = false`。三项额度均以美分计，合计最多 2,500 美分。余额较少时应下调。可选模型字段见示例配置。 [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+容器将凭据以只读方式挂载到 `/run/secrets`。把验证口令发送到机器人私聊，将显示的所有者数字 ID 填入配置。 每月重置时请设置 `period_start = 0` 和 `period_end = 0`。仅固定周期使用 Unix 时间。 设置 IANA 时区（默认 UTC），并保留 `public_enabled = false`。三项额度均以美分计，合计最多 `budget_cents` 美分。余额较少时应下调。可选模型字段见示例配置。 [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/) [config.toml](../setup.md#budget-and-upgrade-settings)
 
 ```bash
 docker compose run --rm --no-deps helper doctor
@@ -56,7 +56,7 @@ docker compose logs --tail=50 helper
 
 在 BotFather 中为机器人启用私聊话题。在主聊天中发送问题、照片或语音消息，即可自动创建话题。点击按钮打开话题并在其中发送后续消息，以使用该话题的历史记录。`/help` 等命令会在当前聊天或话题中回复。每个话题都会验证所有者 ID。关闭话题后，机器人会使用主聊天。 [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
-在 `$HELPER_HOME/config.toml` 中设置 `private_history_messages = 10`。可取 0–30，设为 0 时关闭历史。Helper 最多使用同一话题中相应数量的先前对话消息，包括文字、语音转录及 Telegram 已确认送达的实质回复。历史从新处理的消息开始，七天后过期。命令、主动警示和定时提醒通知不计入历史。主聊天有独立历史。确认后的提醒发回原话题，主动审核警示发到主聊天。
+在 `$HELPER_HOME/config.toml` 中设置 `private_history_messages = 30`。可取 0–30，设为 0 时关闭历史。Helper 最多使用同一话题中相应数量的先前对话消息，包括文字、语音转录及 Telegram 已确认送达的实质回复。历史从新处理的消息开始，七天后过期。命令、主动警示和定时提醒通知不计入历史。主聊天有独立历史。确认后的提醒发回原话题，主动审核警示发到主聊天。
 在所有者私聊中发送 `/image <description>`，生成一张低质量的 1024×1024 JPEG。要编辑照片，请在照片说明中写入 `/edit <changes>`，或用该命令回复同一话题中的照片。在 API 项目中启用图像生成。如果密钥受限，请授予图像生成和编辑端点的访问权限。每条回复显示其预估 OpenAI 费用。主私聊中的置顶消息显示 Helper 的剩余私用预算。
 
 要按参考图生成或编辑照片，可以在说明中写指令，或先发照片再在同一话题中发指令。生成用 `/image`，编辑用 `/edit`。从零生成时请打开新话题。

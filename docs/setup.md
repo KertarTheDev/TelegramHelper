@@ -10,7 +10,7 @@ Helper runs in Docker Compose on an always-on Linux host. Use a non-root operato
 ## Get an OpenAI key
 
 1. Choose an API organization and confirm its available budget and billing period. If using subscription-linked API credits, claim the eligible benefit through ChatGPT **Settings → Billing**, then verify the grant balance and expiry in API billing. [API credit terms](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-2. In that organization, create a project named **Helper**. In its **Members** settings, create a service account named `helper-bot`. Save the project-scoped key when shown. Permit Responses, Moderation, Audio Transcriptions, and model reads for the doctor command. If available, add a US$25 enforced project limit as an additional safeguard. [OpenAI project and key controls](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. In that organization, create a project named **Helper**. In its **Members** settings, create a service account named `helper-bot`. Save the project-scoped key when shown. Permit Responses, Moderation, Audio Transcriptions, and model reads for the doctor command. If available, add a project limit matching your verified budget as an additional safeguard. [OpenAI project and key controls](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
 3. Check whether the organization has separately purchased credits or auto-recharge enabled. The Helper ledger controls its own estimated usage as a portion of the subscription grant.
 
 ## Provide credentials and start privately
@@ -40,11 +40,30 @@ docker compose build helper
 docker compose run --rm --no-deps helper discover owner
 ```
 
-The container mounts credentials read-only under `/run/secrets`. Paste the discovery challenge into the bot DM, then enter the numeric owner IDs in the config. Set `period_start` and `period_end` to Unix seconds for the verified grant, set the owner’s IANA time zone (the default is UTC), and keep `public_enabled = false`. The three allocation settings are in US cents and total at most 2,500. Lower them if fewer credits are available. Optional model overrides use the field names in the configuration example. [Docker Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/)
+The container mounts credentials read-only under `/run/secrets`. Paste the discovery challenge into the bot DM, then enter the numeric owner IDs in the config. Set your IANA time zone and keep `public_enabled = false` during testing. Optional model overrides use the field names in the configuration example. [Docker Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/)
+
+### Budget and upgrade settings
+
+Existing installations keep their own configuration. In `$HELPER_HOME/config.toml`, replace the corresponding settings and add any missing ones. Keep your IDs and other settings. Choose the renewal day that matches your grant.
+
+```toml
+budget_cents = 10000
+private_cents = 5000
+public_cents = 3500
+classification_cents = 1500
+period_start = 0
+period_end = 0
+reset_day_utc = 1
+private_history_messages = 30
+```
+
+All amounts are US cents. The three separate allocations must fit within the total. Public work cannot use the private allocation. Helper tracks its own estimated usage and outstanding reservations. Check actual credits and other apps’ usage separately.
+
+Zero timestamps enable automatic monthly renewal at midnight UTC on the configured day (1–28). For a fixed grant, supply Unix timestamps for its start and exclusive end. An expired fixed grant stays paused. A provider credit rejection pauses paid calls for an hour or until renewal, whichever comes first. Use `/status` to check the current period and usage. Rebuild the image and recreate the service after upgrading.
 
 ```bash
 docker compose run --rm --no-deps helper doctor
-docker compose up -d helper
+docker compose up -d --force-recreate helper
 docker compose logs --tail=50 helper
 ```
 
@@ -54,11 +73,11 @@ Send a text question, a photo, and a voice note. Schedule a test reminder, resta
 
 Enable topics for the bot’s private chats in BotFather. Send a question, photo, or voice message in the main bot chat to start a topic automatically. Use the Open topic button and send follow-up messages there to continue with that topic’s history. Commands such as `/help` reply in the current chat or topic. The owner ID checks apply to every topic. With topics disabled, the bot uses the main chat. [Telegram private-chat topics](https://core.telegram.org/bots/features#topics-in-private-chats)
 
-In `$HELPER_HOME/config.toml`, set `private_history_messages = 10` to change the default window. Allowed values are 0–30 and 0 disables memory. Helper remembers up to that many preceding conversation messages in the same topic, including your text or voice transcripts and substantive bot replies that Telegram confirmed. History starts with new messages processed by Helper and expires after seven days. Commands, unsolicited alerts, and scheduled reminder notifications are outside the history window. The main chat has a separate history. Confirmed reminders return to their original topic, while unsolicited moderation alerts go to the main chat.
+In `$HELPER_HOME/config.toml`, set `private_history_messages = 30` to change the default window. Allowed values are 0–30 and 0 disables memory. Helper remembers up to that many preceding conversation messages in the same topic, including text, transcripts, photo captions, generated photo markers and confirmed replies such as clarification questions. Each entry retains up to 4,000 characters. Use `/status` in a topic to see the available count and photo availability. Vision and editing use the latest eligible image. Reply directly to choose a different photo in the topic. Web research receives a standalone query without history. History starts with new messages processed by Helper and expires after seven days. Commands, unsolicited alerts, and scheduled reminder notifications are outside the history window. The main chat has a separate history. Confirmed reminders return to their original topic, while unsolicited moderation alerts go to the main chat.
 In the owner DM, send `/image <description>` to generate one low-quality 1024×1024 JPEG. To edit a photo, send it with `/edit <changes>` in its caption or reply to a photo in the same topic with that command. Enable Image generation for the API project and allow access to the Images generation and edit endpoints if the key is restricted. Each reply shows its estimated OpenAI cost. A pinned message in the main private chat shows Helper’s remaining private budget.
 
 To generate from a reference or edit a photo, put the instructions in its caption, or send the photo first and follow up in the same topic. Use `/image` for a new image or `/edit` to change the photo. Start a new topic to generate from scratch.
-Use `/new` or the topic buttons, or ask in text or voice. Helper researches current questions before answering with links. Allow Decisions and Chat Completions on restricted OpenAI keys for automatic routing and spoken replies. Ask about an uncaptioned photo in the same topic. Forwarded audio is deleted only after the transcript is delivered. Clear reminders are scheduled immediately. The per-request caps default to US$10 in private and US$0.50 in public.
+Use `/new` or the topic buttons, or ask in text or voice. Helper researches current questions before answering with links. Allow Decisions and Chat Completions on restricted OpenAI keys for automatic routing and spoken replies. Ask about an uncaptioned photo in the same topic. Helper replaces voice messages and forwarded audio with transcripts after Telegram confirms delivery. Long transcripts arrive as text files. Direct voice requests also receive an answer. Forwarded recordings are reference material. Long answers arrive in order, with previews for validated research links when Telegram can display them. Clear reminders are scheduled immediately. The per-request caps default to US$10 in private and US$0.50 in public.
 
 ## Enable the public discussion
 

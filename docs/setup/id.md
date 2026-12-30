@@ -12,7 +12,7 @@ Helper berjalan dengan Docker Compose di server Linux yang terus menyala. Gunaka
 ## Mendapatkan kunci OpenAI
 
 1. Pilih organisasi API dan periksa anggaran serta periode tagihannya. Jika memakai kredit langganan, klaim manfaat melalui ChatGPT **Pengaturan → Penagihan** lalu periksa saldo dan masa berlaku di penagihan API. [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-2. Buat proyek **Helper** dan akun layanan `helper-bot` di **Anggota**. Simpan kunci proyek saat ditampilkan. Izinkan Responses, Moderation, Audio Transcriptions dan pembacaan model untuk `doctor`. Jika tersedia, terapkan batas proyek sebesar US$25. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. Buat proyek **Helper** dan akun layanan `helper-bot` di **Anggota**. Simpan kunci proyek saat ditampilkan. Izinkan Responses, Moderation, Audio Transcriptions dan pembacaan model untuk `doctor`. Jika tersedia, terapkan batas proyek sebesar US$100. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
 3. Periksa apakah organisasi memiliki kredit yang dibeli terpisah atau pengisian otomatis. Helper mencatat perkiraan biayanya terhadap bagian kredit yang dialokasikan.
 
 ## Memasukkan kredensial dan memulai secara privat
@@ -42,7 +42,7 @@ docker compose build helper
 docker compose run --rm --no-deps helper discover owner
 ```
 
-Kontainer memasang kredensial hanya-baca di `/run/secrets`. Kirim kode verifikasi melalui chat pribadi bot lalu isi ID numerik pemilik dalam konfigurasi. Gunakan detik Unix untuk `period_start` dan `period_end` sesuai periode kredit yang dikonfirmasi. Atur zona IANA (bawaan UTC) dan biarkan `public_enabled = false`. Ketiga alokasi dinyatakan dalam sen dolar AS dan totalnya maksimal 2.500. Kurangi jika saldo lebih kecil. Nama kolom opsional untuk model ada di contoh konfigurasi. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+Kontainer memasang kredensial hanya-baca di `/run/secrets`. Kirim kode verifikasi melalui chat pribadi bot lalu isi ID numerik pemilik dalam konfigurasi. Untuk pembaruan bulanan, gunakan `period_start = 0` dan `period_end = 0`. Gunakan waktu Unix hanya untuk periode tetap. Atur zona IANA (bawaan UTC) dan biarkan `public_enabled = false`. Ketiga alokasi dinyatakan dalam sen dolar AS dan totalnya maksimal `budget_cents`. Kurangi jika saldo lebih kecil. Nama kolom opsional untuk model ada di contoh konfigurasi. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/) [config.toml](../setup.md#budget-and-upgrade-settings)
 
 ```bash
 docker compose run --rm --no-deps helper doctor
@@ -56,7 +56,7 @@ Kirim pertanyaan teks, foto, dan pesan suara. Jadwalkan pengingat uji, mulai ula
 
 Aktifkan topik chat pribadi bot di BotFather. Kirim pertanyaan, foto, atau pesan suara di chat utama bot untuk membuka topik secara otomatis. Gunakan tombol untuk membuka topik dan kirim pesan lanjutan di sana agar riwayat topik tersebut digunakan. Perintah seperti `/help` membalas di chat atau topik saat ini. ID pemilik diperiksa di setiap topik. Saat topik dinonaktifkan, bot menggunakan chat utama. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
-Atur `private_history_messages = 10` di `$HELPER_HOME/config.toml`. Nilainya 0–30, dan 0 mematikan riwayat. Helper menggunakan hingga sejumlah itu pesan sebelumnya dari topik yang sama, termasuk teks, transkrip dan jawaban substantif yang pengirimannya dikonfirmasi Telegram. Riwayat mulai dari pesan baru yang diproses dan kedaluwarsa setelah tujuh hari. Perintah, peringatan spontan dan notifikasi pengingat tidak dihitung. Chat utama memiliki riwayat tersendiri. Pengingat terkonfirmasi kembali ke topik asal, sedangkan peringatan moderasi spontan masuk chat utama.
+Atur `private_history_messages = 30` di `$HELPER_HOME/config.toml`. Nilainya 0–30, dan 0 mematikan riwayat. Helper menggunakan hingga sejumlah itu pesan sebelumnya dari topik yang sama, termasuk teks, transkrip dan jawaban substantif yang pengirimannya dikonfirmasi Telegram. Riwayat mulai dari pesan baru yang diproses dan kedaluwarsa setelah tujuh hari. Perintah, peringatan spontan dan notifikasi pengingat tidak dihitung. Chat utama memiliki riwayat tersendiri. Pengingat terkonfirmasi kembali ke topik asal, sedangkan peringatan moderasi spontan masuk chat utama.
 Di chat pribadi pemilik, kirim `/image <description>` untuk membuat satu JPEG 1024×1024 berkualitas rendah. Untuk mengedit foto, kirim foto dengan caption `/edit <changes>` atau balas foto di topik yang sama dengan perintah itu. Aktifkan pembuatan gambar di proyek API dan izinkan endpoint pembuatan serta pengeditan gambar jika kunci dibatasi. Setiap balasan menampilkan perkiraan biaya OpenAI. Pesan tersemat di chat pribadi utama menampilkan sisa anggaran pribadi Helper.
 
 Untuk membuat gambar dari referensi atau mengedit foto, tulis instruksi di caption atau kirim foto lalu instruksi di topik yang sama. Gunakan `/image` untuk membuat dan `/edit` untuk mengedit. Buka topik baru untuk membuat dari awal.

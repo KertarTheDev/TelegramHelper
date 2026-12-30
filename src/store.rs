@@ -404,6 +404,8 @@ impl Store {
         Ok(self.conn()?.query_row(
             "UPDATE outbound SET status='sending',attempts=attempts+1
              WHERE id=(SELECT id FROM outbound WHERE status='queued' AND due<=?1
+                 AND (json_extract(body,'$.helper_previous') IS NULL OR EXISTS(
+                     SELECT 1 FROM outbound prior WHERE prior.key=json_extract(outbound.body,'$.helper_previous') AND prior.status='sent'))
                  AND (key NOT LIKE 'reply:%' OR NOT EXISTS(SELECT 1 FROM settings WHERE key='paused' AND value=1))
                  ORDER BY priority,id LIMIT 1) RETURNING id,method,body,attempts",
             [now()], |r| {
@@ -422,6 +424,8 @@ impl Store {
                  AND key IN (SELECT 'reply:'||chat||':'||message FROM drafts WHERE status='approved' AND expires<=unixepoch());
              UPDATE outbound SET status='cancelled',body='null' WHERE method IN ('sendPhoto','sendVoice','sendDocument')
                  AND status='queued' AND json_extract(body,'$.expires_at')<=unixepoch();
+             UPDATE outbound SET status='cancelled',body='null' WHERE status='queued'
+                 AND json_extract(body,'$.helper_previous') IS NOT NULL AND due<unixepoch()-86400;
              UPDATE drafts SET status='expired', body='' WHERE expires<=unixepoch() AND status IN ('pending','approved');
              UPDATE jobs SET status='failed',event='null' WHERE status='queued' AND created<unixepoch()-3600;
              DELETE FROM jobs WHERE created<unixepoch()-2592000;
@@ -436,7 +440,7 @@ impl Store {
              DELETE FROM drafts WHERE created<unixepoch()-2592000;
              DELETE FROM outbound WHERE due<unixepoch()-2592000 AND status NOT IN ('sending','queued') AND key NOT LIKE 'private-budget:%';
              DELETE FROM reminders WHERE due<unixepoch()-2592000 AND status NOT IN ('scheduled','sending');
-             DELETE FROM usage WHERE created<unixepoch()-2592000 AND period_end<=unixepoch();
+             DELETE FROM usage WHERE created<unixepoch()-2764800 AND period_end<=unixepoch();
              DELETE FROM notices WHERE created<unixepoch()-2592000;"
         )?;
         Ok(())
@@ -500,7 +504,7 @@ pub fn remember(
     role: &str,
     text: &str,
 ) -> Result<()> {
-    let text: String = text.chars().take(1500).collect();
+    let text: String = text.chars().take(4000).collect();
     if !text.trim().is_empty() {
         db.execute(
             "INSERT OR IGNORE INTO private_history VALUES(?1,?2,?3,?4,?5,?6)",
@@ -530,7 +534,7 @@ pub fn remember_delivery(
         db.execute(
             "INSERT OR IGNORE INTO private_history
              SELECT ?1, COALESCE(json_extract(body,'$.message_thread_id'),0), ?2, 'assistant',
-                    substr(json_extract(body,'$.text'),1,1500), ?3
+                    substr(json_extract(body,'$.text'),1,4000), ?3
              FROM outbound WHERE id=?4 AND status='sent' AND remember=1
                  AND json_extract(body,'$.chat_id')=?1 AND json_type(body,'$.text')='text'",
             params![c.owner_chat_id, message, now(), outbound_id],

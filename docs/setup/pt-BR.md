@@ -12,7 +12,7 @@ O Helper roda com Docker Compose em um servidor Linux sempre ligado. Use uma con
 ## Obter uma chave da OpenAI
 
 1. Escolha uma organização da API e confirme o orçamento e o período de cobrança. Se usar créditos de assinatura, resgate o benefício em ChatGPT **Configurações → Cobrança** e confira o saldo e a validade na cobrança da API. [OpenAI](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)
-2. Crie o projeto **Helper** e, em **Membros**, a conta de serviço `helper-bot`. Salve a chave do projeto quando ela aparecer. Autorize Responses, Moderation, Audio Transcriptions e leitura de modelos para `doctor`. Se disponível, imponha um limite de US$ 25 ao projeto. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
+2. Crie o projeto **Helper** e, em **Membros**, a conta de serviço `helper-bot`. Salve a chave do projeto quando ela aparecer. Autorize Responses, Moderation, Audio Transcriptions e leitura de modelos para `doctor`. Se disponível, imponha um limite de US$ 100 ao projeto. [OpenAI](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
 3. Confira se a organização tem créditos comprados separadamente ou recarga automática. O Helper contabiliza seu próprio uso estimado dentro da parcela do crédito concedido.
 
 ## Fornecer as credenciais e iniciar em privado
@@ -42,7 +42,7 @@ docker compose build helper
 docker compose run --rm --no-deps helper discover owner
 ```
 
-O contêiner monta as credenciais somente para leitura em `/run/secrets`. Envie o código de verificação no chat privado do bot e informe os IDs numéricos do proprietário na configuração. Use segundos Unix em `period_start` e `period_end` para o período verificado, informe o fuso IANA (padrão UTC) e mantenha `public_enabled = false`. Os três limites estão em centavos de dólar americano e somam no máximo 2.500. Reduza-os se o saldo for menor. O exemplo de configuração mostra os campos opcionais de modelos. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+O contêiner monta as credenciais somente para leitura em `/run/secrets`. Envie o código de verificação no chat privado do bot e informe os IDs numéricos do proprietário na configuração. Para renovação mensal, use `period_start = 0` e `period_end = 0`. Use datas Unix apenas para períodos fixos. Informe o fuso IANA (padrão UTC) e mantenha `public_enabled = false`. Os três limites estão em centavos de dólar americano e somam no máximo `budget_cents`. Reduza-os se o saldo for menor. O exemplo de configuração mostra os campos opcionais de modelos. [Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/) [config.toml](../setup.md#budget-and-upgrade-settings)
 
 ```bash
 docker compose run --rm --no-deps helper doctor
@@ -56,7 +56,7 @@ Envie uma pergunta escrita, uma foto e um áudio. Agende um lembrete de teste, r
 
 Ative os tópicos privados do bot no BotFather. Envie uma pergunta, foto ou mensagem de voz no chat principal para criar um tópico automaticamente. Use o botão para abrir o tópico e envie as próximas mensagens ali para usar o histórico daquele tópico. Comandos como `/help` respondem no chat ou tópico atual. O ID do proprietário é verificado em cada tópico. Com os tópicos desativados, o bot usa o chat principal. [Telegram](https://core.telegram.org/bots/features#topics-in-private-chats)
 
-Em `$HELPER_HOME/config.toml`, ajuste `private_history_messages = 10`. O intervalo é de 0 a 30. Use 0 para desativar. O Helper usa até esse número de mensagens anteriores do mesmo tópico, incluindo textos, transcrições e respostas relevantes cuja entrega o Telegram confirmou. O histórico começa nas novas mensagens processadas e expira após sete dias. Comandos, alertas espontâneos e notificações de lembretes não entram no histórico. O chat principal tem histórico próprio. Lembretes confirmados retornam ao tópico de origem, e alertas espontâneos de moderação vão para o chat principal.
+Em `$HELPER_HOME/config.toml`, ajuste `private_history_messages = 30`. O intervalo é de 0 a 30. Use 0 para desativar. O Helper usa até esse número de mensagens anteriores do mesmo tópico, incluindo textos, transcrições e respostas relevantes cuja entrega o Telegram confirmou. O histórico começa nas novas mensagens processadas e expira após sete dias. Comandos, alertas espontâneos e notificações de lembretes não entram no histórico. O chat principal tem histórico próprio. Lembretes confirmados retornam ao tópico de origem, e alertas espontâneos de moderação vão para o chat principal.
 No chat privado do proprietário, envie `/image <description>` para gerar um JPEG 1024×1024 em qualidade baixa. Para editar uma foto, envie-a com `/edit <changes>` na legenda ou responda com esse comando a uma foto no mesmo tópico. Ative a geração de imagens no projeto de API e autorize os endpoints de geração e edição se a chave for restrita. Cada resposta mostra seu custo estimado da OpenAI. Uma mensagem fixada no chat privado principal mostra o saldo do orçamento privado do Helper.
 
 Para gerar com uma referência ou editar uma foto, ponha as instruções na legenda ou envie a foto e depois as instruções no mesmo tópico. Use `/image` para gerar e `/edit` para editar. Abra outro tópico para gerar do zero.

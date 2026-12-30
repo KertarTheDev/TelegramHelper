@@ -5,16 +5,19 @@ discussion_id = 0
 public_enabled = false
 # Set this to the owner’s IANA time zone on the deployment host.
 timezone = "UTC"
-# UTC timestamps. Replace both with your actual verified grant period.
+# Monthly budget in US cents. Reset at midnight UTC on day 1–28.
+budget_cents = 10000
+reset_day_utc = 1
+# Leave both zero for recurring months. Unix timestamps select a fixed grant.
 period_start = 0
 period_end = 0
-private_cents = 1500
+private_cents = 5000
 private_request_cents = 1000
 public_request_cents = 50
-public_cents = 700
-classification_cents = 300
+public_cents = 3500
+classification_cents = 1500
 # Previous private messages per topic. Set to 0 to disable memory.
-private_history_messages = 10
+private_history_messages = 30
 decisions_enabled = true
 
 # Optional overrides must use an implemented model and pricing profile.
