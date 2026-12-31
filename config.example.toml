@@ -15,6 +15,9 @@ private_request_cents = 1000
 private_history_tokens = 1050000
 reasoning_effort = "medium"
 routine_effort = "low"
+complex_research_effort = "high"
+# Simultaneous investigations. Set to 1 to run them sequentially.
+research_parallelism = 3
 image_quality = "high"
 # Enable only to use the optional Luna Decisions shortcut.
 decisions_enabled = false

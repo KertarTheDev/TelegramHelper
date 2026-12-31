@@ -354,12 +354,13 @@ impl Store {
                  AND status='queued' AND json_extract(body,'$.expires_at')<=unixepoch();
              UPDATE outbound SET status='cancelled',body='null' WHERE status='queued'
                  AND json_extract(body,'$.helper_previous') IS NOT NULL AND due<unixepoch()-86400;
-             UPDATE jobs SET status='failed',event='null' WHERE status='queued' AND created<unixepoch()-3600;
-             DELETE FROM jobs WHERE created<unixepoch()-2592000;
+             UPDATE jobs SET status='failed',event='null' WHERE status='queued' AND lane<>3 AND created<unixepoch()-3600;
+             DELETE FROM jobs WHERE created<unixepoch()-2592000 AND status NOT IN ('queued','running');
              UPDATE outbound SET body='null' WHERE due<unixepoch()-604800 AND status NOT IN ('sending','queued') AND key NOT LIKE 'private-budget:%';
              DELETE FROM outbound WHERE due<unixepoch()-2592000 AND status NOT IN ('sending','queued') AND key NOT LIKE 'private-budget:%';
              DELETE FROM reminders WHERE due<unixepoch()-2592000 AND status NOT IN ('scheduled','sending');
-             DELETE FROM usage WHERE created<unixepoch()-2764800 AND period_end<=unixepoch();
+             DELETE FROM usage WHERE created<unixepoch()-2764800 AND period_end<=unixepoch()
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE lane=3 AND root=usage.request_id AND status IN ('queued','running'));
              DELETE FROM notices WHERE created<unixepoch()-2592000;"
         )?;
         Ok(())

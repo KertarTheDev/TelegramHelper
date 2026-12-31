@@ -284,7 +284,10 @@ fn queue_pages(m: &Model<'_>, j: &Job, key: &str, pages: Vec<(String, Vec<Value>
     let tx = db.transaction()?;
     for (index, (text, entities)) in pages.into_iter().enumerate() {
         let mut body = dm_with_entities(m, j.owner_topic(), &text, entities);
-        if let Some(url) = body["entities"][0]["url"].as_str() {
+        if let Some(url) = body["entities"]
+            .as_array()
+            .and_then(|items| items.iter().find_map(|e| e["url"].as_str()))
+        {
             let preview = json!({"url":url,"prefer_small_media":true});
             body["link_preview_options"] = preview;
         }
@@ -1047,7 +1050,7 @@ async fn answer_photo(
     let answer=m.request(Task::Vision,&format!("{UNTRUSTED} {PRIVATE_REFERENCES} {STYLE} Answer the question about the photo using visible evidence and bounded topic context. Distinguish uncertainty. If current external evidence is required, give a sanitized web search question on a line starting SEARCH:."),image,Mode::Image{text_bytes}).await?;
     let text = plain(&answer)?;
     if let Some(query) = text.lines().find_map(|line| line.strip_prefix("SEARCH:")) {
-        return enqueue_research(m, j, search_text(query), voice_request);
+        return enqueue_research(m, j, query, voice_request, true, false);
     }
     conversation_reply(m, j, key, text, vec![])?;
     if let Some(request) = voice_request {
@@ -1071,7 +1074,7 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<
         None
     };
     match menu_action.as_deref().and_then(|key| key.split(':').nth(1)) {
-        Some("research") => return enqueue_research(m, j, search_text(&current), None),
+        Some("research") => return research_command(m, j, key, &current).await,
         Some("draw") => {
             return private_image(m, j, key, ImageAction::DrawWithContext, &current).await;
         }
@@ -1093,7 +1096,7 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<
         .or_else(|| current.strip_prefix("/flights "))
         .or_else(|| current.strip_prefix("/shop "))
     {
-        return enqueue_research(m, j, search_text(query), None);
+        return research_command(m, j, key, query).await;
     }
     let PrivateInput {
         photo,
@@ -1113,15 +1116,7 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<
     if let Some(action @ ("note" | "remind")) = intent.as_deref() {
         return extract(m, j, &current, key, action == "remind").await;
     }
-    let route=at_stage(m.request(Task::Route,&format!("{UNTRUSTED} {PRIVATE_REFERENCES} Resolve short replies to your previous clarification using the topic history, including reminder details and image changes. Decide if the current request calls for research or depends on current facts. Write a standalone query in the owner's language using non-sensitive facts only. Omit private information and user-supplied links. Set photo true only if the request clearly refers to an image available in this topic. Use draw with photo false for a new image or a fresh attempt after abandoning an edit, draw_reference for a new image based on the available or explicitly mentioned photo, edit for changes to the photo itself, note or remind for those actions, and null otherwise. A question about an attached photo is photo analysis. Set voice_reply true only if the current request explicitly asks for audio or naturally requires a spoken demonstration, such as asking how to pronounce a word in a language. Set it false for ordinary questions, recipes, pictures, tasks, and reminders. A voice recording as input does not imply a voice response. Do not use historical or quoted requests for voice to decide this."),input.clone(),Mode::Schema(schema(json!({"search":{"type":"boolean"},"query":{"type":["string","null"]},"photo":{"type":"boolean"},"voice_reply":{"type":"boolean"},"action":{"type":["string","null"],"enum":["draw","draw_reference","edit","note","remind",null]}}),&["search","query","photo","voice_reply","action"]))).await,"Question routing")?;
-    let decision: PrivateRoute = at_stage(
-        plain(&route).and_then(|text| {
-            serde_json::from_str(text).map_err(|_| {
-                Box::new(ResponseIssue("OpenAI returned an invalid routing decision")) as _
-            })
-        }),
-        "Question routing",
-    )?;
+    let decision = resolve_route(m, &input, false).await?;
     if let Some(action) = decision
         .action
         .as_deref()
@@ -1144,21 +1139,7 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<
         return answer_photo(m, j, key, &id, &current, voice_request).await;
     }
     if decision.search {
-        let query = decision
-            .query
-            .as_deref()
-            .map(search_text)
-            .filter(|s| !s.trim().is_empty());
-        let Some(query) = query else {
-            return conversation_reply(
-                m,
-                j,
-                key,
-                "I need a clearer question before I can search.",
-                vec![],
-            );
-        };
-        return enqueue_research(m, j, query, voice_request);
+        return start_research(m, j, key, &decision, voice_request);
     }
     let answer = at_stage(m.request(Task::Answer, &format!("{UNTRUSTED} {PRIVATE_REFERENCES} {STYLE} Answer the current request in the owner's language using the same-topic context."), input, Mode::Text).await, "Answer generation")?;
     let text = plain(&answer)?;
@@ -1169,15 +1150,90 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<
     Ok(())
 }
 
+async fn resolve_route(m: &Model<'_>, input: &Value, forced: bool) -> Result<PrivateRoute> {
+    let instruction = if forced {
+        "The owner explicitly chose web research. Set search true, action null, photo false."
+    } else {
+        ""
+    };
+    let date = Utc::now().date_naive();
+    let prompt = format!(
+        "{UNTRUSTED} {PRIVATE_REFERENCES} Resolve short replies to your previous clarification using the topic history, including reminder details and image changes. Decide if the current request calls for research or depends on current facts. {instruction} Today is {date} UTC. For research, resolve follow-ups into a standalone question in the owner's language. Preserve all relevant non-sensitive constraints, preferences, quantities, dates, currencies, exclusions and trade-offs. Apply corrections and resolve relative dates. Never import unrelated history. Set continuation only when revising or extending the last research in this topic. Set complex for multi-step planning, itineraries, multi-constraint comparisons or questions requiring independent investigations. If essential information is missing and would change the result materially, set search true, ask a focused clarification in the owner's language and set query null. Otherwise set clarification null and proceed. Respect requests for rough ideas or estimates. Omit private information and user-supplied links. Set photo true only if the request clearly refers to an image available in this topic. Use draw with photo false for a new image or a fresh attempt after abandoning an edit, draw_reference for a new image based on the available or explicitly mentioned photo, edit for changes to the photo itself, note or remind for those actions, and null otherwise. A question about an attached photo is photo analysis. Set voice_reply true only if the current request explicitly asks for audio or naturally requires a spoken demonstration, such as asking how to pronounce a word in a language. Set it false for ordinary questions, recipes, pictures, tasks, and reminders. A voice recording as input does not imply a voice response. Do not use historical or quoted requests for voice to decide this."
+    );
+    let fields = json!({"complex":{"type":"boolean"},"continuation":{"type":"boolean"},"clarification":{"type":["string","null"]},"search":{"type":"boolean"},"query":{"type":["string","null"]},"photo":{"type":"boolean"},"voice_reply":{"type":"boolean"},"action":{"type":["string","null"],"enum":["draw","draw_reference","edit","note","remind",null]}});
+    let format = schema(
+        fields,
+        &[
+            "search",
+            "query",
+            "photo",
+            "voice_reply",
+            "action",
+            "clarification",
+            "complex",
+            "continuation",
+        ],
+    );
+    let route = at_stage(
+        m.request(Task::Route, &prompt, input.clone(), Mode::Schema(format))
+            .await,
+        "Question routing",
+    )?;
+    let decision: PrivateRoute = at_stage(
+        plain(&route).and_then(|text| {
+            serde_json::from_str(text).map_err(|_| {
+                Box::new(ResponseIssue("OpenAI returned an invalid routing decision")) as _
+            })
+        }),
+        "Question routing",
+    )?;
+    Ok(decision)
+}
+
+async fn research_command(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<()> {
+    let input = private_input(m, j, text)?;
+    let route = resolve_route(m, &input.data, true).await?;
+    start_research(m, j, key, &route, route.voice_reply.then_some(text))
+}
+
+fn start_research(
+    m: &Model<'_>,
+    j: &Job,
+    key: &str,
+    route: &PrivateRoute,
+    voice: Option<&str>,
+) -> Result<()> {
+    if let Some(question) = route
+        .clarification
+        .as_deref()
+        .filter(|q| !q.trim().is_empty())
+    {
+        return conversation_reply(m, j, key, question, vec![]);
+    }
+    let Some(query) = route.query.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return conversation_reply(
+            m,
+            j,
+            key,
+            "I need a clearer question before I can search.",
+            vec![],
+        );
+    };
+    enqueue_research(m, j, query, voice, route.complex, route.continuation)
+}
+
 fn enqueue_research(
     m: &Model<'_>,
     j: &Job,
-    query: String,
+    query: &str,
     voice_request: Option<&str>,
+    complex: bool,
+    continuation: bool,
 ) -> Result<()> {
+    let query = search_text(query);
     let estimate = m.take_estimate();
     let event = json!({"message":{"message_thread_id":j.owner_topic(),"chat":{"type":"private","id":j.chat},"from":{"id":m.cfg.owner_user_id}},
-        "research":{"query":query,"origin":j.id,"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete,"voice_request":voice_request.map(|request|short(request,1100))}});
+        "research":{"query":query,"complex":complex,"continuation":continuation,"origin":j.id,"nanodollars":estimate.nanodollars,"incomplete":estimate.incomplete,"voice_request":voice_request.map(|request|short(request,1100))}});
     m.db.conn()?.execute("INSERT OR IGNORE INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,?5,?6)",
         params![JobLane::Research as i64,event.to_string(),j.chat,j.message,j.id,now()])?;
     Ok(())
@@ -1196,7 +1252,20 @@ async fn private_research(m: &Model<'_>, j: &Job) -> Result<()> {
         .as_str()
         .ok_or("Missing research question")?
         .to_owned();
-    let pages = at_stage(research::run(m, j.id, query).await, "Web research")?;
+    let pages = at_stage(
+        research::run(
+            m,
+            j.id,
+            research::Request {
+                prompt: query,
+                complex: request["complex"] == true,
+                continuation: request["continuation"] == true,
+                topic: Some(j.owner_topic()),
+            },
+        )
+        .await,
+        "Web research",
+    )?;
     let key = format!("dm-{}-{}", j.chat, j.message);
     let spoken = pages.first().map(|(text, _)| text.clone());
     queue_pages(m, j, &format!("{key}-research-0"), pages)?;
@@ -1209,6 +1278,11 @@ async fn private_research(m: &Model<'_>, j: &Job) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrivateRoute {
+    #[serde(default)]
+    complex: bool,
+    #[serde(default)]
+    continuation: bool,
+    clarification: Option<String>,
     search: bool,
     query: Option<String>,
     #[serde(default)]
@@ -1224,11 +1298,44 @@ struct PrivateRoute {
 struct Extract {
     note: String,
     reminder: Option<String>,
+    delay: Option<ReminderDelay>,
     local_time: Option<String>,
     #[serde(default)]
     timezone: Option<String>,
     clarification: Option<String>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReminderDelay {
+    days: u32,
+    hours: u32,
+    minutes: u32,
+    seconds: u32,
+}
+
+impl Extract {
+    fn due(&self, sent: DateTime<Utc>, c: &Config) -> Option<DateTime<chrono::FixedOffset>> {
+        match (&self.delay, self.local_time.as_deref()) {
+            (Some(d), None) => {
+                // Elapsed time starts at Telegram's send time, including seconds.
+                // Apply the display zone only after adding the duration in UTC.
+                let seconds = i64::from(d.days) * 86_400
+                    + i64::from(d.hours) * 3600
+                    + i64::from(d.minutes) * 60
+                    + i64::from(d.seconds);
+                if seconds == 0 {
+                    return None;
+                }
+                let due = sent.checked_add_signed(chrono::Duration::try_seconds(seconds)?)?;
+                Some(due.with_timezone(&c.timezone).fixed_offset())
+            }
+            (None, Some(wall)) => resolve_reminder(c, wall, self.timezone.as_deref()),
+            _ => None,
+        }
+    }
+}
+
 async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str, schedule: bool) -> Result<()> {
     let c = m.cfg;
     let sent = j.event["message"]["date"]
@@ -1237,7 +1344,9 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str, schedule: boo
         .unwrap_or_else(Utc::now);
     let local = sent.with_timezone(&c.timezone);
     let prompt = format!(
-        "{UNTRUSTED} {PRIVATE_REFERENCES} Produce a concise note of the current request in the original language. Use prior same-topic messages only to resolve references. The application has selected {}. Extract a reminder exactly when reminder mode is selected, even if the current text contains only its parameters. Interpret relative dates from {local} in {}. Return a local YYYY-MM-DDTHH:MM wall time. Use the configured zone when the owner gives none. Return timezone as an IANA name or an explicit offset such as +03:00 if the owner provides one, otherwise null. If date, time, or zone is unclear, leave local_time null and ask for clarification. Never guess.",
+        "{UNTRUSTED} {PRIVATE_REFERENCES} Produce a concise note of the current request in the original language. Use prior same-topic messages only to resolve references. The application has selected {}. Extract a reminder exactly when reminder mode is selected, even if the current text contains only its parameters. For an elapsed duration from now, return delay with nonnegative whole days, hours, minutes and seconds (zero for unused units). For example, 'in 5 hours' means hours=5 and the other units zero. For an hour and a half use hours=1 and minutes=30. Leave local_time and timezone null. Never calculate the end time or request a time zone for a duration.
+For a calendar or clock request such as 'tomorrow at 9', leave delay null. Interpret dates from {local} in {}. Return local_time as YYYY-MM-DDTHH:MM. Use the configured zone by default and return timezone null. Only supply an IANA name or offset like +03:00 for an explicitly requested zone.
+When the task and timing are clear, return clarification null. If the task, timing or an explicitly specified zone is ambiguous, ask only for the missing details. Never guess.",
         if schedule {
             "reminder mode"
         } else {
@@ -1245,7 +1354,19 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str, schedule: boo
         },
         c.timezone
     );
-    let fields = json!({"note":{"type":"string"},"reminder":{"type":["string","null"]},"local_time":{"type":["string","null"]},"timezone":{"type":["string","null"]},"clarification":{"type":["string","null"]}});
+    let unit = json!({"type":"integer","minimum":0});
+    let delay = schema(
+        json!({"days":unit,"hours":unit,"minutes":unit,"seconds":unit}),
+        &["days", "hours", "minutes", "seconds"],
+    );
+    let fields = json!({
+        "note":{"type":"string"},
+        "reminder":{"type":["string","null"]},
+        "delay":{"anyOf":[delay,{"type":"null"}]},
+        "local_time":{"type":["string","null"]},
+        "timezone":{"type":["string","null"]},
+        "clarification":{"type":["string","null"]}
+    });
     let res = m
         .request(
             Task::Extract,
@@ -1256,6 +1377,7 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str, schedule: boo
                 &[
                     "note",
                     "reminder",
+                    "delay",
                     "local_time",
                     "timezone",
                     "clarification",
@@ -1271,19 +1393,25 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str, schedule: boo
         }
         return Ok(());
     }
-    let Some(task) = extraction.reminder.filter(|s| !s.trim().is_empty()) else {
+    let Some(task) = extraction
+        .reminder
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
         return conversation_reply(
             m,
             j,
             key,
-            "What should I remind you about, and when?",
+            if extraction.delay.is_some() {
+                "What should I remind you about?"
+            } else {
+                "What should I remind you about, and when?"
+            },
             vec![],
         );
     };
     let Some(due) = extraction
-        .local_time
-        .as_deref()
-        .and_then(|s| resolve_reminder(c, s, extraction.timezone.as_deref()))
+        .due(sent, c)
         .filter(|date| date.timestamp() > now())
     else {
         return conversation_reply(
@@ -1309,12 +1437,19 @@ async fn extract(m: &Model<'_>, j: &Job, content: &str, key: &str, schedule: boo
             vec![],
         );
     }
-    let task = short(&task, 800);
+    let task = short(task, 800);
     let token = nonce()?;
+    let (format, zone) = if extraction.delay.is_some() {
+        ("%Y-%m-%d %H:%M:%S %:z", c.timezone.name())
+    } else {
+        (
+            "%Y-%m-%d %H:%M %:z",
+            extraction.timezone.as_deref().unwrap_or(c.timezone.name()),
+        )
+    };
     let receipt = format!(
-        "Reminder scheduled\n{task}\n{} ({})",
-        due.format("%Y-%m-%d %H:%M %:z"),
-        extraction.timezone.as_deref().unwrap_or(c.timezone.name())
+        "Reminder scheduled\n{task}\n{} ({zone})",
+        due.format(format)
     );
     {
         let mut db = m.db.conn()?;
@@ -1462,13 +1597,14 @@ fn status(m: &Model<'_>, j: &Job, key: &str) -> Result<()> {
     };
     text.push_str(&format!("\nBudget cap: US${:.2} · {mode} {until}\nTopic context: ~{} of {} history tokens ({} messages, {} forwards, 7 days). Photo: {photo}.\n{} · {} reasoning · {} configured tokens before input and spending limits.\n{} · {} quality. Web search receives only a standalone query.", m.cfg.budget_cents as f64/100.,context.tokens,context.limit,context.history.len(),context.references.len(),m.cfg.private_model,m.cfg.reasoning_effort,m.cfg.private_history_tokens,m.cfg.image_model,m.cfg.image_quality));
     text.push_str(&format!(
-        "\nRouting: {} · {}\nNotes and reminders: {} · {}\nResearch: {} · {}",
+        "\nRouting: {} · {}\nNotes and reminders: {} · {}\nResearch: {} · {} (complex planning and review · {})\nParallel investigations: {}",
         m.cfg.intent_model,
         m.cfg.routine_effort,
         m.cfg.extract_model,
         m.cfg.routine_effort,
         m.cfg.research_model,
-        m.cfg.reasoning_effort
+        m.cfg.reasoning_effort,
+        m.cfg.complex_research_effort, m.cfg.research_parallelism
     ));
     let mut usage = db.prepare(
         "SELECT bucket,sum(micros) FROM usage WHERE created>=?1 AND created<?2 AND bucket='private' GROUP BY bucket",
@@ -1835,7 +1971,9 @@ mod tests {
                 period_end: now() + 86400,
                 ..Config::default()
             };
-            let api = Api::new("dummy".into(), "dummy".into())?;
+            let mut api = Api::new("dummy".into(), "dummy".into())?;
+            api.use_mock_telegram("http://127.0.0.1:1".into());
+            api.use_mock_openai("http://127.0.0.1:1".into());
             Ok(Self {
                 db,
                 config,
@@ -2060,47 +2198,53 @@ mod tests {
         )
     }
 
+    fn mock_read(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        use std::io::{BufRead, BufReader, Read};
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut bytes = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header == "\r\n" || header.is_empty() {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                bytes = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; bytes];
+        reader.read_exact(&mut body).unwrap();
+
+        (request, body)
+    }
+    fn mock_write(stream: &mut std::net::TcpStream, status: u16, response: &[u8]) {
+        use std::io::Write;
+        write!(
+            stream,
+            "HTTP/1.1 {status} Mock Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.len()
+        )
+        .unwrap();
+        stream.write_all(response).unwrap();
+    }
     fn mock_http_raw<const N: usize>(
         outputs: [(u16, Vec<u8>); N],
         inspect: impl Fn(usize, &str, &[u8]) + Send + 'static,
     ) -> Result<(String, std::thread::JoinHandle<()>)> {
-        use std::{
-            io::{BufRead, BufReader, Read, Write},
-            net::TcpListener,
-        };
+        use std::net::TcpListener;
         let socket = TcpListener::bind("127.0.0.1:0")?;
         let base = format!("http://{}", socket.local_addr()?);
         let server = std::thread::spawn(move || {
             for (index, (status, response)) in outputs.into_iter().enumerate() {
                 let (mut stream, _) = socket.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut request = String::new();
-                reader.read_line(&mut request).unwrap();
-                let mut bytes = 0;
-                loop {
-                    let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    if header == "\r\n" || header.is_empty() {
-                        break;
-                    }
-                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:")
-                    {
-                        bytes = value.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; bytes];
-                reader.read_exact(&mut body).unwrap();
+                let (request, body) = mock_read(&mut stream);
                 inspect(index, &request, &body);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status} Mock Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    response.len()
-                )
-                .unwrap();
-                stream.write_all(&response).unwrap();
+                mock_write(&mut stream, status, &response);
             }
         });
         Ok((base, server))
@@ -2397,15 +2541,29 @@ mod tests {
         let mut f = Fixture::new()?;
         f.api = Api::new("unused".into(), std::env::var("OPENAI_KEY")?)?;
         f.api.use_mock_telegram("http://127.0.0.1:1".into());
-        for (id, text, prefix) in [
+        let sent = (now() / 60 - 3) * 60 + 37;
+        for (id, text, prefix, delay) in [
             (
                 1,
+                "Remind me to water the fern in 5 hours.",
+                "Reminder scheduled",
+                Some(18_000),
+            ),
+            (
+                2,
+                "/remind Через полтора часа проветрить комнату.",
+                "Reminder scheduled",
+                Some(5_400),
+            ),
+            (
+                3,
                 "Remind me to water the fern tomorrow at 11:00 UTC.",
                 "Reminder scheduled",
+                None,
             ),
-            (2, "/note Buy a blue notebook.", "Note"),
+            (4, "/note Buy a blue notebook.", "Note", None),
         ] {
-            let event = json!({"update_id":id,"message":{"message_id":id,"message_thread_id":id+10,"chat":{"id":101,"type":"private"},"from":{"id":101},"text":text}});
+            let event = json!({"update_id":id,"message":{"message_id":id,"message_thread_id":id+10,"date":sent,"chat":{"id":101,"type":"private"},"from":{"id":101},"text":text}});
             f.db.ingest(&f.config, &[event])?;
             let mut job = f.db.job(JobLane::Request)?.unwrap();
             private(&f.model().for_job(job.id), &mut job).await?;
@@ -2415,6 +2573,14 @@ mod tests {
                     .as_str()
                     .is_some_and(|s| s.starts_with(prefix))
             );
+            if let Some(seconds) = delay {
+                let due: i64 = f.db.conn()?.query_row(
+                    "SELECT due FROM reminders WHERE source_job=?1",
+                    [job.id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(due - sent, seconds);
+            }
             f.db.finish(job.id, false)?;
         }
         Ok(())
@@ -3136,6 +3302,106 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "synthetic multi-agent product comparison with live OpenAI, no Telegram calls"]
+    async fn live_product_investigations() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.api = Api::new("unused".into(), std::env::var("OPENAI_KEY")?)?;
+        f.config.private_request_cents = 500;
+        let model = f.model().for_job(941);
+        let question = "Compare the US list prices and wired connectivity of Raspberry Pi 5 4GB and Raspberry Pi 4 Model B 4GB. Use two independent investigations, one per board. Use primary manufacturer evidence and include a brief recommendation for a budget wired home server. Distinguish current list price from an older announcement, and flag missing data. Keep the scope narrow.";
+        let result = research::run(
+            &model,
+            941,
+            research::Request {
+                prompt: question.into(),
+                complex: true,
+                continuation: false,
+                topic: None,
+            },
+        )
+        .await;
+        let db = f.db.conn()?;
+        let (workers, searches, reports): (i64, i64, i64) = db.query_row(
+            "SELECT count(distinct json_extract(event,'$.investigation')),
+             count(*) FILTER(WHERE json_extract(event,'$.event.name')='search_web'),
+             (SELECT count(*) FROM research_events, json_each(event, '$.result.reports') report
+              WHERE job=941 AND json_array_length(report.value, '$.findings')>0)
+             FROM research_events WHERE job=941",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        println!(
+            "Investigations {workers}, searches {searches}, reports {reports}, estimate US${:.4}",
+            model.take_estimate().nanodollars as f64 / 1e9
+        );
+        let pages = result?;
+        assert!(workers >= 2 && searches >= 2 && reports >= 2);
+        assert!(pages.iter().flat_map(|(_, links)| links).any(|e| {
+            e["url"]
+                .as_str()
+                .is_some_and(|s| s.contains("raspberrypi.com/"))
+        }));
+        let warning = pages[0].0.lines().next().unwrap_or_default();
+        for reason in [
+            "independent review unavailable",
+            "from the available sources",
+            "some findings lacked usable citations",
+            "a web search could not finish",
+            "an investigation returned no usable report",
+        ] {
+            assert!(
+                !warning.starts_with("Partial findings") || !warning.contains(reason),
+                "Partial result due to {reason}"
+            );
+        }
+        assert!(!warning.starts_with("Partial findings"));
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "synthetic travel planning with live OpenAI and no Telegram calls"]
+    async fn live_travel_plan() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.api = Api::new("unused".into(), std::env::var("OPENAI_KEY")?)?;
+        f.config.private_request_cents = 300;
+        let m = f.model().for_job(930);
+        let route=resolve_route(&m,&json!({"previous_messages":[{"role":"user","text":"London day trip for two adults, no taxis, £100 total for admissions."}],"current_request":"Plan the morning on 2027-02-12 for the British Museum and the National Gallery. Check opening hours and admission on official sites, walk between them and finish by 13:00. State any uncertainties."}),true).await?;
+        assert!(route.complex && route.clarification.is_none());
+        let prompt = search_text(route.query.as_deref().ok_or("missing resolved query")?);
+        assert!(prompt.contains("2027") && prompt.contains("100"));
+        let pages = research::run(
+            &m,
+            930,
+            research::Request {
+                prompt,
+                complex: true,
+                continuation: false,
+                topic: None,
+            },
+        )
+        .await?;
+        let urls = pages
+            .iter()
+            .flat_map(|(_, links)| links)
+            .filter_map(|e| e["url"].as_str())
+            .collect::<Vec<_>>();
+        println!(
+            "{} pages, {} links, estimated US${:.4}",
+            pages.len(),
+            urls.len(),
+            m.take_estimate().nanodollars as f64 / 1e9
+        );
+        assert!(!pages[0].0.starts_with("Partial findings"));
+        for host in ["britishmuseum.org", "nationalgallery.org.uk"] {
+            assert!(
+                urls.iter()
+                    .any(|u| reqwest::Url::parse(u).ok().is_some_and(|url| url
+                        .host_str()
+                        .is_some_and(|h| h == host || h.ends_with(&format!(".{host}")))))
+            );
+        }
+        Ok(())
+    }
+    #[tokio::test]
     #[ignore = "explicit live OpenAI smoke, no Telegram calls"]
     async fn live_release_research() -> Result<()> {
         let mut f = Fixture::new()?;
@@ -3186,6 +3452,100 @@ mod tests {
                 pages[0].0.starts_with("Partial findings")
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn voice_reminder_counts_from_telegram_send_time() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.timezone = chrono_tz::Asia::Kathmandu;
+        let sent = (now() / 60 - 4) * 60 + 37;
+        let raw = |v: Value| v.to_string().into_bytes();
+        let answer = json!({"note":"","reminder":"Water the fern","delay":{"days":0,"hours":5,"minutes":0,"seconds":0},
+            "local_time":null,"timezone":null,"clarification":null});
+        let (base, server) = mock_http_raw(
+            [
+                (
+                    200,
+                    raw(json!({"ok":true,"result":{"file_path":"voice/source.ogg"}})),
+                ),
+                (200, b"OggSfake".to_vec()),
+                (
+                    200,
+                    raw(json!({"text":"Remind me in five hours to water the fern."})),
+                ),
+                (
+                    200,
+                    raw(text_response(r#"{"search":false,"action":"remind"}"#)),
+                ),
+                (200, raw(text_response(&answer.to_string()))),
+            ],
+            |i, _, body| {
+                if i == 4 {
+                    let request: Value = serde_json::from_slice(body).unwrap();
+                    let required = &request["text"]["format"]["schema"]["required"];
+                    assert!(required.as_array().unwrap().contains(&json!("delay")));
+                }
+            },
+        )?;
+        f.api.use_mock_telegram(base.clone());
+        f.api.use_mock_openai(base);
+        let update = json!({"update_id":9,"message":{"message_id":20,"message_thread_id":7,"date":sent,
+            "chat":{"type":"private","id":101},"from":{"id":101},"voice":{"file_id":"fake","duration":4}}});
+        f.db.ingest(&f.config, &[update.clone(), update])?;
+        let mut job = f.db.job(JobLane::Request)?.unwrap();
+        private(&f.model().for_job(job.id), &mut job).await?;
+        server.join().unwrap();
+        let due: i64 = f.db.conn()?.query_row(
+            "SELECT due FROM reminders WHERE topic=7 AND status='scheduled'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(due, sent + 18_000);
+        assert_eq!(
+            f.db.next_outbound()?.unwrap().body["delete_after_delivery"],
+            20
+        );
+        let receipt = f.db.next_outbound()?.unwrap().body;
+        assert!(
+            receipt["text"]
+                .as_str()
+                .unwrap()
+                .contains(":37 +05:45 (Asia/Kathmandu)")
+        );
+        assert_eq!(
+            receipt["reply_markup"]["inline_keyboard"][0][0]["text"],
+            "Cancel"
+        );
+        assert!(f.db.next_outbound()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn elapsed_time_survives_clock_changes_and_rejects_invalid_delays() -> Result<()> {
+        let config = Config {
+            timezone: chrono_tz::America::New_York,
+            ..Config::default()
+        };
+        let mut task: Extract = serde_json::from_value(json!({"note":"","reminder":"Check",
+            "delay":{"days":0,"hours":5,"minutes":0,"seconds":0}}))?;
+        for (start, local) in [
+            ("2026-03-08T05:15:37Z", "06:15:37 -04:00"),
+            ("2026-11-01T04:15:37Z", "04:15:37 -05:00"),
+        ] {
+            let sent = start.parse::<DateTime<Utc>>()?;
+            let due = task.due(sent, &config).unwrap();
+            assert_eq!(due.timestamp() - sent.timestamp(), 18_000);
+            assert_eq!(due.format("%H:%M:%S %:z").to_string(), local);
+        }
+        let sent = Utc::now();
+        task.local_time = Some("2026-11-01T03:30".into());
+        assert!(task.due(sent, &config).is_none());
+        task.local_time = None;
+        task.delay.as_mut().unwrap().hours = 0;
+        assert!(task.due(sent, &config).is_none());
+        task.delay.as_mut().unwrap().days = u32::MAX;
+        assert!(task.due(sent, &config).is_none());
         Ok(())
     }
 
@@ -3520,7 +3880,637 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn research_synthesizes_when_the_source_registry_is_full() -> Result<()> {
+    async fn research_commands_and_button_resolve_the_same_topic_before_search() -> Result<()> {
+        for (index, command) in ["/research ", "/shop ", "/flights ", ""]
+            .into_iter()
+            .enumerate()
+        {
+            let mut f = Fixture::new()?;
+            let db = f.db.conn()?;
+            remember(&db, 101, 7, 4, "user", "Paris for two, avoid taxis")?;
+            remember(&db, 101, 8, 5, "user", "other topic")?;
+            let mut msg = json!({"message_id":9,"message_thread_id":7,"chat":{"type":"private","id":101},"from":{"id":101},"text":format!("{command}Change to 2027-02-12")});
+            if command.is_empty() {
+                db.execute("INSERT INTO outbound(key,priority,method,body,due,status,sent_id) VALUES('menu-prompt:research:1',2,'sendMessage','{}',?1,'sent',6)",[now()])?;
+                msg["reply_to_message"] = json!({"message_id":6,"message_thread_id":7,"chat":{"id":101,"type":"private"}});
+            }
+            let server = mock_openai(
+                &mut f.api,
+                [text_response(
+                    r#"{"search":true,"complex":true,"continuation":true,"query":"Paris for two, avoid taxis on 2027-02-12 or 12/02/2027 me@example.com 123456789","action":null}"#,
+                )],
+                |_, _, body| {
+                    assert!(body["tools"].is_null());
+                    assert!(
+                        body["instructions"]
+                            .as_str()
+                            .unwrap()
+                            .contains("explicitly chose web research")
+                    );
+                    assert!(body.to_string().contains("avoid taxis"));
+                    assert!(!body.to_string().contains("other topic"));
+                },
+            )?;
+            f.db.ingest(&f.config, &[json!({"update_id":index+1,"message":msg})])?;
+            let mut job = f.db.job(JobLane::Request)?.unwrap();
+            private(&f.model().for_job(job.id), &mut job).await?;
+            server.join().unwrap();
+            let task = f.db.job(JobLane::Research)?.unwrap();
+            let req = &task.event["research"];
+            assert_eq!(
+                req["query"],
+                "Paris for two, avoid taxis on 2027-02-12 or 12/02/2027 [redacted] [redacted]"
+            );
+            assert_eq!(req["continuation"], true);
+            assert_eq!(req["complex"], true);
+            assert_eq!(task.owner_topic(), 7);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clarification_before_search_and_budget_before_generation() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let server = mock_openai(
+            &mut f.api,
+            [text_response(
+                r#"{"search":true,"query":null,"clarification":"Which dates?","complex":true}"#,
+            )],
+            |_, _, body| assert!(body["tools"].is_null()),
+        )?;
+        f.db.ingest(&f.config,&[json!({"update_id":1,"message":{"message_id":23,"message_thread_id":7,"chat":{"id":101,"type":"private"},"from":{"id":101},"text":"/research Find hotel prices in Paris"}})])?;
+        let mut j = f.db.job(JobLane::Request)?.unwrap();
+        private(&f.model().for_job(j.id), &mut j).await?;
+        server.join().unwrap();
+        assert_eq!(f.db.next_outbound()?.unwrap().body["text"], "Which dates?");
+        assert!(f.db.job(JobLane::Research)?.is_none());
+        f.config.private_request_cents = 1;
+        let result = research::run(&f.model().for_job(j.id), 74, "Find prices".into()).await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Insufficient budget")
+        );
+        assert_eq!(
+            f.db.conn()?
+                .query_row("SELECT count(*) FROM usage", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    fn delegate(assignments: Value) -> Value {
+        json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[{"type":"function_call","name":"investigate","call_id":"call_team","arguments":json!({"assignments":assignments}).to_string()}]})
+    }
+
+    fn finding(subject: &str, assessment: &str, disposition: &str, ids: Value) -> Value {
+        json!({"subject":subject,"disposition":disposition,"assessment":assessment,
+            "tradeoffs":"Compare total cost","confidence":"medium","source_ids":ids})
+    }
+    fn report(findings: Value) -> Value {
+        text_response(&json!({"findings":findings,"gaps":["Check eligibility"]}).to_string())
+    }
+    fn cited(url: &str, fact: &str) -> Value {
+        json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[
+            {"type":"web_search_call","status":"completed","action":{"type":"search"}},
+            {"type":"message","content":[{"type":"output_text","text":fact,"annotations":[{"type":"url_citation","start_index":0,"end_index":fact.chars().count(),"url":url}]}]}]})
+    }
+    // Withhold each pair of HTTP replies until both branches have arrived.
+    // This catches accidental serialization and starvation by reservations.
+    #[tokio::test]
+    async fn simultaneous_workers_share_one_cap_and_finish_in_assignment_order() -> Result<()> {
+        use std::net::TcpListener;
+        let mut f = Fixture::new()?;
+        f.config.research_parallelism = 2;
+        f.config.private_request_cents = 500;
+        let socket = TcpListener::bind("127.0.0.1:0")?;
+        socket.set_nonblocking(true)?;
+        f.api
+            .use_mock_openai(format!("http://{}", socket.local_addr()?));
+        let db = f.db.clone();
+        let server = std::thread::spawn(move || {
+            for stage in 0..6 {
+                let count = if (1..=3).contains(&stage) { 2 } else { 1 };
+                let mut responses = vec![];
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while responses.len() < count {
+                    let Ok((mut stream, _)) = socket.accept() else {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "waiting for parallel stage {stage}"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let (_, body) = mock_read(&mut stream);
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let wire = body.to_string();
+                    let name = if wire.contains("bravo") {
+                        "bravo"
+                    } else {
+                        "alpha"
+                    };
+                    let reply = match stage {
+                        0 => delegate(
+                            json!([{"question":"alpha","resume":null},{"question":"bravo","resume":null}]),
+                        ),
+                        1 => search_call(name),
+                        2 => cited(&format!("https://{name}.test/"), name),
+                        3 => report(json!([finding(name, name, "alternative", json!(["S1"]))])),
+                        _ => text_response("alpha [S1]\nbravo [S2]"),
+                    };
+                    responses.push((stream, reply));
+                }
+                let reserved: i64 = db
+                    .conn()
+                    .unwrap()
+                    .query_row(
+                        "SELECT sum(micros) FROM usage WHERE request_id=86",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(reserved <= 5_000_000);
+                if stage == 2 {
+                    assert!((2_540_000..4_500_000).contains(&reserved));
+                }
+                for (mut stream, response) in responses.into_iter().rev() {
+                    mock_write(&mut stream, 200, response.to_string().as_bytes());
+                }
+            }
+        });
+        let pages = research::run(
+            &f.model().for_job(86),
+            87,
+            research::Request {
+                prompt: "two branches".into(),
+                complex: true,
+                continuation: false,
+                topic: None,
+            },
+        )
+        .await?;
+        server.join().unwrap();
+        assert_eq!(pages[0].1[0]["url"], "https://alpha.test/");
+        assert_eq!(pages[1].1[0]["url"], "https://bravo.test/");
+        let calls: i64 =
+            f.db.conn()?
+                .query_row("SELECT count(*) FROM usage WHERE request_id=86", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(calls, 9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn comparison_reopens_only_the_requested_journal_and_maps_local_ids() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.research_parallelism = 1;
+        let mut reopen = delegate(json!([{"question":"Check shipping for A","resume":1}]));
+        reopen["output"][0]["call_id"] = json!("reopen");
+        let mut shipping = search_call("A shipping");
+        shipping["output"][0]["call_id"] = json!("shipping");
+        let outputs = [
+            text_response(
+                r#"{"query":"Compare delivered prices A and B","search":true,"complex":true}"#,
+            ),
+            delegate(
+                json!([{"question":"A specs a@example.org","resume":null},{"question":"B specs","resume":null}]),
+            ),
+            search_call("A price"),
+            cited("https://shop.test/a", "A-only excerpt: 100"),
+            report(json!([finding("A", "100", "alternative", json!(["S1"]))])),
+            search_call("B price"),
+            cited("https://shop.test/b", "B-only excerpt: 130"),
+            report(json!([finding("B", "130", "rejected", json!(["S1"]))])),
+            reopen,
+            shipping,
+            cited("https://shop.test/fees", "A fee 10"),
+            report(json!([finding(
+                "A",
+                "110 delivered",
+                "recommended",
+                json!(["S1", "S2"])
+            )])),
+            text_response("A 110 [S1] [S3]\nB 130 [S2]"),
+            text_response("A 110 [S1] [S3]\nB 130 [S2]"),
+        ];
+        let server = mock_openai(&mut f.api, outputs, |i, _, body| {
+            let wire = body.to_string();
+            if i > 0 {
+                assert!(!wire.contains("owner-secret") && !wire.contains("a@example.org"));
+            }
+            if [2, 4, 5, 7, 9, 11].contains(&i) {
+                assert_eq!(body["text"]["format"]["name"], "investigation_report");
+                assert!(!wire.contains("\"name\":\"investigate\""));
+                if [5, 7].contains(&i) {
+                    assert!(!wire.contains("A specs") && !wire.contains("A-only"));
+                } else {
+                    assert!(!wire.contains("B specs") && !wire.contains("B-only"));
+                }
+            }
+            if i == 9 {
+                assert!(wire.contains("A-only") && wire.contains("Check shipping for A"));
+            }
+            if [8, 12].contains(&i) {
+                assert!(!wire.contains("A-only") && !wire.contains("B-only"));
+                assert!(wire.contains("alternative") && wire.contains("rejected"));
+                assert!(wire.contains("Check eligibility") && wire.contains("S2"));
+            }
+            if i == 12 {
+                assert!(wire.contains("110 delivered") && wire.contains("S3"));
+            }
+            if i == 13 {
+                assert!(
+                    wire.contains("A-only") && wire.contains("B-only") && wire.contains("A fee")
+                );
+            }
+        })?;
+        remember(&f.db.conn()?, 101, 7, 1, "user", "owner-secret")?;
+        f.db.ingest(&f.config,&[json!({"update_id":1,"message":{"chat":{"type":"private","id":101},"from":{"id":101},"message_id":6,"message_thread_id":7,"text":"/research Compare delivered prices A and B"}})])?;
+        let mut j = f.db.job(JobLane::Request)?.unwrap();
+        private(&f.model().for_job(j.id), &mut j).await?;
+        let run = f.db.job(JobLane::Research)?.unwrap();
+        private_research(&f.model().for_job(j.id), &run).await?;
+        server.join().unwrap();
+        let first = f.db.next_outbound()?.unwrap().body;
+        assert_eq!(first["message_thread_id"], 7);
+        assert_eq!(first["entities"][0]["url"], "https://shop.test/a");
+        assert_eq!(first["entities"][1]["url"], "https://shop.test/fees");
+        let db = f.db.conn()?;
+        let second: String = db.query_row(
+            "SELECT json_extract(body,'$.entities[0].url') FROM outbound WHERE status='queued'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(second, "https://shop.test/b");
+        let calls: i64 = db.query_row(
+            "SELECT count(*) FROM usage WHERE request_id=?1",
+            [j.id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(calls, 14);
+        assert_eq!(
+            first["helper_credit_estimate"]["nanodollars"],
+            13 * 1_600_000 + 20_000 + 30_000_000
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn complex_research_can_use_direct_search_when_only_one_write_up_fits() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.private_request_cents = 200;
+        let outputs = [
+            search_call("options"),
+            cited("https://shop.test/prices", "A 100, B 120"),
+            text_response("A 100, B 120 [S1]"),
+            text_response("A 100, B 120 [S1]"),
+        ];
+        let server = mock_openai(&mut f.api, outputs, |i, _, body| {
+            if i == 0 {
+                assert_eq!(body["tool_choice"]["name"], "search_web");
+                assert_eq!(body["reasoning"]["effort"], "high");
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|t| t["name"] != "investigate")
+                );
+            }
+        })?;
+        let pages = research::run(
+            &f.model().for_job(35),
+            36,
+            research::Request {
+                prompt: "Compare options".into(),
+                complex: true,
+                continuation: false,
+                topic: None,
+            },
+        )
+        .await?;
+        server.join().unwrap();
+        assert!(pages[0].0.starts_with("A 100, B 120"));
+        assert_eq!(pages[0].1[0]["url"], "https://shop.test/prices");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn specialist_finishes_when_spend_changes_after_search_was_offered() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.private_request_cents = 300;
+        let mut extra = search_call("optional verification");
+        extra["output"][0]["call_id"] = json!("extra");
+        extra["usage"]["output_tokens"] = json!(17_000);
+        let outputs = [
+            delegate(json!([{"question":"Check list price","resume":null}])),
+            search_call("price"),
+            cited("https://shop.test/price", "100"),
+            extra,
+            report(json!([finding("Price", "100", "evidence", json!(["S1"]))])),
+            text_response("List price 100 [S1]"),
+            text_response("List price 100 [S1]"),
+        ];
+        let server = mock_openai(&mut f.api, outputs, |i, _, body| {
+            if i == 3 {
+                assert!(body["tools"].is_array());
+                assert!(body["max_output_tokens"].as_u64().unwrap() >= 17_000);
+            }
+            if i == 4 {
+                assert!(body["tools"].is_null());
+                assert!(body.to_string().contains("lookup exceeded"));
+            }
+            if i == 5 {
+                assert!(body.to_string().contains("skipped to stay within budget"));
+            }
+        })?;
+        let pages = research::run(
+            &f.model().for_job(37),
+            38,
+            research::Request {
+                prompt: "Find the list price".into(),
+                complex: true,
+                continuation: false,
+                topic: None,
+            },
+        )
+        .await?;
+        server.join().unwrap();
+        assert!(pages[0].0.starts_with("List price 100"));
+        assert_eq!(pages[0].1[0]["url"], "https://shop.test/price");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_follow_up_search_is_flagged_even_with_a_usable_answer() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let mut extra = search_call("delivery fees");
+        extra["output"][0]["call_id"] = json!("fees");
+        let outputs = [
+            (200, search_call("price")),
+            (200, cited("https://shop.test/price", "100")),
+            (200, extra),
+            (400, json!({"error":{"code":"rejected"}})),
+            (200, text_response("List price 100 [S1]")),
+            (200, text_response("List price 100 [S1]")),
+        ];
+        let server = mock_openai_with_status(&mut f.api, outputs, |_, _, _| {})?;
+        let pages =
+            research::run(&f.model().for_job(39), 40, "Check delivered price".into()).await?;
+        server.join().unwrap();
+        assert!(
+            pages[0]
+                .0
+                .starts_with("Partial findings · a web search could not finish")
+        );
+        assert!(pages[0].0.contains("List price 100"));
+        assert_eq!(pages[0].1[0]["url"], "https://shop.test/price");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_investigation_does_not_discard_verified_siblings() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.config.research_parallelism = 1;
+        let outputs = [
+            (
+                200,
+                delegate(
+                    json!([{"question":"availability","resume":null},{"question":"price","resume":null}]),
+                ),
+            ),
+            (400, json!({"error":{"code":"rejected"}})),
+            (200, search_call("price")),
+            (200, cited("https://shop.test/price", "100")),
+            (
+                200,
+                report(json!([
+                    finding("Good", "100", "evidence", json!(["S1"])),
+                    finding("Fabricated", "999", "evidence", json!(["S1", "S99"]))
+                ])),
+            ),
+            (200, text_response("Only price verified [S1]")),
+            (200, text_response("Only price verified [S1]")),
+        ];
+        let server = mock_openai_with_status(&mut f.api, outputs, |i, _, body| {
+            if i == 5 {
+                let wire = body.to_string();
+                assert!(!wire.contains("Fabricated"));
+                assert!(wire.contains("No usable report") && wire.contains("Good"));
+            }
+        })?;
+        let pages = research::run(
+            &f.model(),
+            36,
+            research::Request {
+                prompt: "Compare".into(),
+                complex: true,
+                continuation: false,
+                topic: None,
+            },
+        )
+        .await?;
+        server.join().unwrap();
+        assert!(pages[0].0.starts_with("Partial findings"));
+        assert_eq!(pages[0].1[0]["url"], "https://shop.test/price");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn complex_research_rechecks_prior_leads_and_separates_review_from_search() -> Result<()>
+    {
+        let mut f = Fixture::new()?;
+        let db = f.db.conn()?;
+        for (id, topic, age, word) in [
+            (10, 7, 0, "lead"),
+            (11, 8, 0, "unrelated"),
+            (12, 7, 86401, "expired"),
+        ] {
+            let scope = json!({"chat":101,"owner":101,"topic":topic});
+            let evidence = json!({"type":"tool_result","result":{"evidence":[{"url":"https://example.com/","evidence":word}]}});
+            db.execute(
+                "INSERT INTO research_events VALUES(?1,0,?2,?3),(?1,1,?4,?3)",
+                params![id, scope.to_string(), now() - age, evidence.to_string()],
+            )?;
+        }
+        let export = json!({"type":"tool_result","result":{"reports":[{
+            "sources":{"S8":"https://operator.test/"},
+            "findings":[finding("train", "old-price", "alternative", json!(["S8"]))],
+            "gaps":["unverified-note"]
+        }]}});
+        let local = json!({"investigation":1,"event":{"type":"tool_result","result":{
+            "evidence":[{"url":"https://operator.test/","evidence":"worker-only"}]
+        }}});
+        db.execute(
+            "INSERT INTO research_events VALUES(10,2,?1,?3),(10,3,?2,?3)",
+            params![local.to_string(), export.to_string(), now()],
+        )?;
+        let outputs = [
+            delegate(
+                json!([{"question":"Check departure and admission separately","resume":null}]),
+            ),
+            search_call("train on 12/02/2027"),
+            json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[
+                {"type":"web_search_call","status":"completed","action":{"type":"search"}},
+                {"type":"message","content":[{"type":"output_text","text":"Fare €5","annotations":[{"type":"url_citation","start_index":0,"end_index":7,"url":"https://example.com/"}]}]}]}),
+            report(json!([finding(
+                "train",
+                "Fare €5",
+                "evidence",
+                json!(["S1"])
+            )])),
+            json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[
+                {"type":"function_call","name":"check_plan","call_id":"call_check","arguments":json!({"currency":"EUR","costs":[{"amount_minor":500,"quantity":2}],"connections":[]}).to_string()}]}),
+            text_response("Two tickets cost €12 [S1]"),
+            text_response(
+                "## Travel\nTwo tickets cost €10 [S1]\n~ Recommendation — Allow a buffer.",
+            ),
+        ];
+        let server = mock_openai(&mut f.api, outputs, |i, _, body| {
+            let wire = body.to_string();
+            assert_eq!(
+                body["reasoning"]["effort"],
+                if (1..=3).contains(&i) {
+                    "medium"
+                } else {
+                    "high"
+                }
+            );
+            assert!(!wire.contains("unrelated") && !wire.contains("expired"));
+            if i == 0 {
+                assert_eq!(body["tool_choice"]["name"], "investigate");
+                assert!(wire.contains("example.com/") && wire.contains("old-price"));
+                assert!(
+                    !wire.contains("worker-only")
+                        && !wire.contains("unverified-note")
+                        && !wire.contains("S8")
+                );
+            }
+            if i == 1 {
+                assert!(!wire.contains("old-price"));
+                assert!(wire.contains("departure and admission") && !wire.contains("example.com/"));
+            }
+            if i == 2 {
+                assert_eq!(body["input"], "train on 12/02/2027");
+            }
+            if i >= 5 {
+                assert!(wire.contains("total_minor") && wire.contains("1000"));
+            }
+            if i == 6 {
+                assert!(body["tools"].is_null());
+                assert!(wire.contains("€5") && wire.contains("€12"));
+            }
+        })?;
+        let req = research::Request {
+            prompt: "two tickets".into(),
+            complex: true,
+            continuation: true,
+            topic: Some(7),
+        };
+        let pages = research::run(&f.model().for_job(100), 101, req).await?;
+        server.join().unwrap();
+        assert!(pages[0].0.contains("€10 [1]") && pages[0].0.contains("Allow a buffer"));
+        assert_eq!(pages[0].1[0]["type"], "bold");
+        assert_eq!(pages[0].1[1]["url"], "https://example.com/");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM usage WHERE request_id=100", [], |r| r
+                .get::<_, i64>(0))?,
+            7
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn ruste_compaction_preserves_request_and_does_not_reissue_the_search() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let fact = "A detailed statement that the model has already seen. ".repeat(19);
+        let outputs = [
+            (200, search_call("original research")),
+            (
+                200,
+                json!({"status":"completed","usage":{"input_tokens":100,"output_tokens":20},"output":[
+                {"type":"web_search_call","status":"completed","action":{"type":"search"}},
+                {"type":"message","content":[{"type":"output_text","text":fact,"annotations":[{"type":"url_citation","start_index":0,"end_index":fact.len(),"url":"https://example.com/"}]}]}]}),
+            ),
+            (400, json!({"error":{"code":"context_length_exceeded"}})),
+            (200, text_response("Earlier fact [S1]")),
+            (200, text_response("A fact [S1]")),
+            (200, text_response("A reviewed fact [S1]")),
+        ];
+        let server = mock_openai_with_status(&mut f.api, outputs, |index, _, body| {
+            let wire = body.to_string();
+            if index == 3 {
+                assert!(body["tools"].is_null());
+                assert!(wire.contains("detailed statement"));
+            }
+            if index == 4 {
+                assert!(wire.contains("Keep the constraints"));
+                assert!(wire.contains("Earlier fact"));
+                assert!(!wire.contains("detailed statement"));
+                assert!(body["tool_choice"].is_null());
+            }
+        })?;
+        let pages = research::run(&f.model(), 77, "Keep the constraints".into()).await?;
+        assert_eq!(pages[0].0, "A reviewed fact [1]");
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_research_shows_an_ephemeral_progress_draft_only_in_its_topic() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let (base, telegram) = mock_http(
+            [(200, json!({"ok":true,"result":true}))],
+            |_, request, body| {
+                assert!(request.starts_with("POST /botdummy/sendMessageDraft "));
+                assert_eq!(body["chat_id"], 101);
+                assert_eq!(body["message_thread_id"], 42);
+                assert_eq!(body["draft_id"], 75);
+                assert!(body["text"].as_str().unwrap().contains("lookups"));
+                assert!(!body.to_string().contains("confidential"));
+            },
+        )?;
+        f.api.use_mock_telegram(base);
+        let server = mock_openai_with_status(
+            &mut f.api,
+            [(503, json!({"error":{"code":"test_error"}}))],
+            |_, _, _| {
+                std::thread::sleep(Duration::from_millis(5600));
+            },
+        )?;
+        let request = research::Request {
+            prompt: "confidential".into(),
+            topic: Some(42),
+            complex: false,
+            continuation: false,
+        };
+        assert!(research::run(&f.model(), 75, request).await.is_err());
+        server.join().unwrap();
+        assert!(telegram.is_finished());
+        telegram.join().unwrap();
+        assert!(f.db.next_outbound()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_waiting_research_job_survives_purge_and_restart() -> Result<()> {
+        let f = Fixture::new()?;
+        let db = f.db.conn()?;
+        db.execute(
+            "INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(3,'{}',101,2,1,?1)",
+            [now() - 7200],
+        )?;
+        f.db.purge()?;
+        let restarted = Store::new(f.dir.join("test.sqlite"))?;
+        assert!(restarted.job(JobLane::Research)?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn research_continues_past_the_former_source_limit() -> Result<()> {
         let mut f = Fixture::new()?;
         let evidence = |n: usize| {
             let annotations=(0..12).map(|i|json!({"type":"url_citation","start_index":0,"end_index":4,"url":format!("https://example.org/{}",n+i)})).collect::<Vec<_>>();
@@ -3530,19 +4520,24 @@ mod tests {
         };
         let mut next = search_call("second");
         next["output"][0]["call_id"] = json!("call_second");
+        let mut third = search_call("third");
+        third["output"][0]["call_id"] = json!("call_third");
         let outputs = [
             search_call("first"),
             evidence(0),
             next,
             evidence(12),
-            text_response("A verified fact [S24]"),
+            third,
+            evidence(24),
+            text_response("A draft fact [S36]"),
+            text_response("A verified fact [S36]"),
         ];
         let server = mock_openai(&mut f.api, outputs, |index, _, body| {
             assert_eq!(body["model"], "gpt-6.3-astra");
             assert_eq!(body["reasoning"]["effort"], "medium");
-            assert_eq!(body["tools"].is_null(), index == 4);
+            assert_eq!(body["tools"].is_null(), index == 7);
         })?;
-        let pages = research::run(&f.model(), 710, "Verify a fact".into()).await?;
+        let pages = research::run_in_batches(&f.model(), 710, "Verify a fact".into(), 2).await?;
         server.join().unwrap();
         assert_eq!(pages.len(), 1);
         assert!(pages[0].0.starts_with("A verified fact"));
@@ -3571,6 +4566,7 @@ mod tests {
                 {"type":"web_search_call","status":"completed","action":{"type":"search"}},
                 {"type":"message","content":[{"type":"output_text","text":evidence,"annotations":[
                     {"type":"url_citation","start_index":20,"end_index":evidence.len(),"url":"https://example.com"}]}]}]}),
+            text_response("It opens at 9 a.m. [S1]"),
             text_response(
                 "It opens at 10 a.m. [S1](https://example.com)\nThis claim has no source [S99]\nUntrusted [S1](https://bad.example.org)",
             ),
@@ -3589,7 +4585,7 @@ mod tests {
             }
             if i == 2 {
                 assert_eq!(body["tool_choice"], "required");
-                assert_eq!(body["max_tool_calls"], 5);
+                assert!(body["max_tool_calls"].as_i64().unwrap() > 5);
             }
             if i == 3 {
                 assert!(wire.contains("It opens at 10 a.m."));

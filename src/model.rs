@@ -6,7 +6,11 @@ use crate::{
 };
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::{cell::Cell, time::Duration};
+use std::{
+    cell::Cell,
+    sync::{Condvar, Mutex, MutexGuard},
+    time::Duration,
+};
 
 pub const CONTEXT_WINDOW: usize = 1_050_000;
 const MAX_INPUT: usize = 922_000;
@@ -14,8 +18,9 @@ const LONG_INPUT: i64 = 272_000;
 const PRIVATE_SCHEMA_OUTPUT: i64 = 2048;
 pub const PRIVATE_TEXT_OUTPUT: i64 = 6000;
 const SEARCH_INPUT_RESERVE: i64 = 140_000;
-pub const SEARCH_OUTPUT: i64 = 2000;
-pub const SEARCH_TOOLS: i64 = 5;
+pub const RESEARCH_OUTPUT: i64 = 128_000;
+const SEARCH_MICROS: i64 = SEARCH_NANODOLLARS / 1000;
+const MIN_OUTPUT: i64 = 16; // Responses API minimum
 const SEARCH_NANODOLLARS: i64 = 10_000_000;
 const TRANSCRIPTION_NANODOLLARS_PER_SECOND: i64 = 75_000;
 const IMAGE_GENERATION_RESERVE_MICRODOLLARS: i64 = 100_000;
@@ -47,6 +52,12 @@ fn image_nanos(usage: &Value) -> Option<i64> {
 pub struct CreditEstimate {
     pub nanodollars: i64,
     pub incomplete: bool,
+}
+
+pub enum ResearchCall {
+    Text,
+    Controller { input: i64 },
+    Hosted { synthesis: i64 },
 }
 
 pub enum Task {
@@ -101,11 +112,58 @@ fn remaining_budget(db: &rusqlite::Connection, c: &Config, at: i64) -> Result<i6
 pub fn private_budget_remaining(db: &Store, c: &Config) -> Result<i64> {
     remaining_budget(&db.conn()?, c, now())
 }
+// Sibling agents share the original request ledger. Only admission is
+// serialized. A temporary reservation must not look like permanent spend.
+pub struct ResearchPool {
+    slots: usize,
+    lead_reserve: i64,
+    in_flight: Mutex<usize>,
+    settled: Condvar,
+}
+impl ResearchPool {
+    pub fn new(slots: usize, lead_reserve: i64) -> Self {
+        Self {
+            slots,
+            lead_reserve,
+            in_flight: Mutex::new(0),
+            settled: Condvar::new(),
+        }
+    }
+    // Used only from blocking research threads. Recheck the database after
+    // every completion, including rejected and ambiguous provider calls.
+    fn admit(&self, model: &Model<'_>, minimum: i64) -> Result<(MutexGuard<'_, usize>, i64)> {
+        let mut active = self
+            .in_flight
+            .lock()
+            .map_err(|_| "Research pool unavailable")?;
+        loop {
+            let room = model.available()?.saturating_sub(self.lead_reserve);
+            if room >= minimum || *active == 0 {
+                return Ok((active, room));
+            }
+            active = self
+                .settled
+                .wait(active)
+                .map_err(|_| "Research pool unavailable")?;
+        }
+    }
+}
+struct InFlight<'a>(&'a ResearchPool);
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.in_flight.lock() {
+            *active -= 1;
+            self.0.settled.notify_all();
+        }
+    }
+}
+
 pub struct Model<'a> {
     pub api: &'a Api,
     pub cfg: &'a Config,
     pub db: &'a Store,
     estimate: Cell<CreditEstimate>,
+    pool: Option<&'a ResearchPool>,
     request: Option<(i64, i64)>,
 }
 
@@ -231,9 +289,15 @@ impl<'a> Model<'a> {
             cfg,
             db,
             estimate: Cell::default(),
+            pool: None,
             request: None,
         }
     }
+    pub fn for_investigation(mut self, pool: &'a ResearchPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
     pub fn take_estimate(&self) -> CreditEstimate {
         self.estimate.take()
     }
@@ -280,9 +344,7 @@ impl<'a> Model<'a> {
         if let Some((id, cap)) = self.request {
             let used = request_spend(&tx, id)?;
             if cap.saturating_sub(used) < micros.saturating_add(headroom) {
-                return Err(Box::new(ResponseIssue(
-                    "This request reached its spending limit",
-                )));
+                return Err(Box::new(ResponseIssue::SPENDING_LIMIT));
             }
         }
         let at = now();
@@ -355,47 +417,144 @@ impl<'a> Model<'a> {
         }
         Ok(())
     }
-    // Avoid asking the controller to plan another paid search when the
-    // remaining budget can only cover synthesis of the existing evidence.
-    pub fn room_for_private_search(&self, controller_bytes: usize) -> Result<bool> {
+    fn available(&self) -> Result<i64> {
         let db = self.db.conn()?;
         let mut room = remaining_budget(&db, self.cfg, now())?;
         if let Some((id, cap)) = self.request {
             room = room.min(cap - request_spend(&db, id)?);
         }
-        let search = rates(&self.cfg.research_model).ok_or("unsupported search model")?;
-        let hosted =
-            search.reserve_cost(SEARCH_INPUT_RESERVE, SEARCH_OUTPUT) + SEARCH_TOOLS * 10_000;
-        let synthesis = search.reserve_cost(controller_bytes as i64 + 4096, PRIVATE_TEXT_OUTPUT);
-        Ok(room >= hosted + synthesis + 65_000)
+        Ok(room.max(0))
     }
 
-    pub async fn research_call(&self, body: Value, hosted: bool) -> Result<Value> {
-        let pricing = rates(body["model"].as_str().unwrap_or_default())
-            .ok_or("model has no local pricing ceiling")?;
-        let tools = if hosted {
-            body["max_tool_calls"]
-                .as_i64()
-                .ok_or("missing search limit")?
+    // Leave room for a synthesis call after each hosted search. These are
+    // estimates for choosing tools. Every paid request reserves atomically.
+    pub fn synthesis_reserve(&self, input: i64) -> Result<i64> {
+        let p = rates(&self.cfg.research_model).ok_or("unsupported research model")?;
+        Ok(p.reserve_cost(input + 4096, PRIVATE_TEXT_OUTPUT))
+    }
+
+    pub fn room_for_private_search(&self, headroom: i64) -> Result<bool> {
+        let p = rates(&self.cfg.research_model).ok_or("unsupported research model")?;
+        let minimum = headroom + p.reserve_cost(SEARCH_INPUT_RESERVE, MIN_OUTPUT) + SEARCH_MICROS;
+        let room = match self.pool {
+            Some(pool) => pool.admit(self, minimum)?.1,
+            None => self.available()?,
+        };
+        Ok(room >= minimum)
+    }
+
+    pub async fn research_input(&self, body: &Value) -> Result<i64> {
+        let bytes = body.to_string().len() as i64 + 4096;
+        if bytes <= LONG_INPUT {
+            return Ok(bytes);
+        }
+        let mut request = json!({"model":body["model"],"input":body["input"]});
+        for field in ["instructions", "tools"] {
+            if !body[field].is_null() {
+                request[field] = body[field].clone();
+            }
+        }
+        let count = self
+            .api
+            .research_response("responses/input_tokens", request)
+            .await?;
+        let tokens = count["input_tokens"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or(ResponseIssue("Invalid research token count"))?;
+        if tokens > MAX_INPUT as i64 - 4096 {
+            return Err(Box::new(local_agent_core::overflow::ContextOverflow));
+        }
+        Ok(tokens + 4096)
+    }
+
+    fn reserve_research(
+        &self,
+        body: &mut Value,
+        pricing: &Pricing,
+        input: i64,
+        headroom: i64,
+        hosted: bool,
+    ) -> Result<(i64, Option<InFlight<'_>>)> {
+        let minimum =
+            pricing.reserve_cost(input, MIN_OUTPUT) + if hosted { SEARCH_MICROS } else { 0 };
+        let mut guard = None;
+        let (remaining, protected) = if let Some(pool) = self.pool {
+            let (active, room) = pool.admit(self, minimum + headroom)?;
+            let free = room.saturating_sub(headroom);
+            // Fewer slots near exhaustion. Shares apply to one reservation,
+            // never to the investigation's cumulative spend.
+            let slots = (pool.slots - *active)
+                .min((free.max(0) / minimum) as usize)
+                .max(1);
+            guard = Some((pool, active));
+            (free / slots as i64, headroom + pool.lead_reserve)
+        } else {
+            (self.available()?.saturating_sub(headroom), headroom)
+        };
+        // Split variable spend between hosted actions and generation. Spare
+        // money after the model output ceiling is available for more actions.
+        let variable = remaining.saturating_sub(pricing.reserve_cost(input, 0));
+        let minimum = pricing.reserve_cost(input, MIN_OUTPUT) - pricing.reserve_cost(input, 0);
+        if variable < minimum + if hosted { SEARCH_MICROS } else { 0 } {
+            return Err(Box::new(ResponseIssue::SPENDING_LIMIT));
+        }
+        let actions = if hosted {
+            (variable - minimum) / 2 / SEARCH_MICROS
         } else {
             0
         };
-        let output = body["max_output_tokens"]
-            .as_i64()
-            .ok_or("missing research output limit")?;
-        let input = if hosted {
-            SEARCH_INPUT_RESERVE
+        let action_budget = if hosted {
+            actions.max(1) * SEARCH_MICROS
         } else {
-            body.to_string().len() as i64 + 4096
+            0
         };
-        let id = self.reserve_with_headroom(
-            pricing.reserve_cost(input, output) + tools * 10_000,
-            if hosted { 65_000 } else { 0 },
-        )?;
-        let result = match self.api.oa("responses", body).await {
+        let mut low = MIN_OUTPUT;
+        let mut high = RESEARCH_OUTPUT;
+        while low < high {
+            let mid = (low + high + 1) / 2;
+            if pricing.reserve_cost(input, mid) <= remaining - action_budget {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        body["max_output_tokens"] = json!(low);
+        let cost = pricing.reserve_cost(input, low);
+        let tools = if hosted {
+            let count = ((remaining - cost) / SEARCH_MICROS).min(i32::MAX as i64);
+            body["max_tool_calls"] = json!(count);
+            count
+        } else {
+            0
+        };
+        let id = self.reserve_with_headroom(cost + tools * SEARCH_MICROS, protected)?;
+        let ticket = guard.map(|(pool, mut active)| {
+            *active += 1;
+            InFlight(pool)
+        });
+        Ok((id, ticket))
+    }
+
+    pub async fn research_call(&self, mut body: Value, kind: ResearchCall) -> Result<Value> {
+        let pricing = rates(body["model"].as_str().unwrap_or_default())
+            .ok_or("model has no local pricing ceiling")?;
+        let (input, headroom, hosted) = match kind {
+            ResearchCall::Hosted { synthesis } => (SEARCH_INPUT_RESERVE, synthesis, true),
+            ResearchCall::Controller { input } => (input, 0, false),
+            ResearchCall::Text => (self.research_input(&body).await?, 0, false),
+        };
+        let (id, _ticket) = self.reserve_research(&mut body, &pricing, input, headroom, hosted)?;
+        let result = match self.api.research_response("responses", body).await {
             Ok(value) => value,
             Err(err) => {
                 self.handle_request_failure(id, err.as_ref())?;
+                if err
+                    .downcast_ref::<Failure>()
+                    .is_some_and(|e| e.status == 400 && e.code == "model context limit exceeded")
+                {
+                    return Err(Box::new(local_agent_core::overflow::ContextOverflow));
+                }
                 return Err(err);
             }
         };
@@ -406,7 +565,10 @@ impl<'a> Model<'a> {
             usage["input_tokens"].as_i64(),
             usage["output_tokens"].as_i64(),
         ) {
-            self.charge(id, pricing.reserve_cost(i, o) + searches * 10_000)?;
+            // Never permit an unmetered loop on an invalid zero usage report.
+            if i + o > 0 {
+                self.charge(id, pricing.reserve_cost(i, o) + searches * SEARCH_MICROS)?;
+            }
         }
         Ok(result)
     }
@@ -702,8 +864,11 @@ impl std::fmt::Display for AllocationUnavailable {
 }
 impl std::error::Error for AllocationUnavailable {}
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ResponseIssue(pub &'static str);
+impl ResponseIssue {
+    pub const SPENDING_LIMIT: Self = Self("This request reached its spending limit");
+}
 impl std::fmt::Display for ResponseIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -755,6 +920,27 @@ pub fn output(result: &Value) -> Result<&Value> {
 pub fn schema(fields: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
 }
+// Only exempt complete calendar dates. A run of digits, an invalid
+// date or a date embedded in an account identifier stays redacted.
+fn calendar_date(word: &str) -> bool {
+    let token = word.trim_matches(['(', ')', '[', ']', ',', '.', ';', ':', '!', '?', '"']);
+    if token.len() > 10
+        || !token
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'/' | b'.'))
+    {
+        return false;
+    }
+    let parts: Vec<_> = token.split(['-', '/', '.']).collect();
+    if parts.len() != 3 || !(parts[0].len() == 4 || parts[2].len() == 4) {
+        return false;
+    }
+    [
+        "%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y", "%d-%m-%Y", "%m-%d-%Y",
+    ]
+    .iter()
+    .any(|f| chrono::NaiveDate::parse_from_str(token, f).is_ok())
+}
 // Strip links, addresses, handles and likely phone/account numbers before web search.
 pub fn search_text(text: &str) -> String {
     text.split_whitespace()
@@ -764,7 +950,7 @@ pub fn search_text(text: &str) -> String {
                 || lower.contains("t.me/")
                 || lower.starts_with("www.")
                 || word.contains('@')
-                || word.bytes().filter(u8::is_ascii_digit).count() >= 7
+                || (word.bytes().filter(u8::is_ascii_digit).count() >= 7 && !calendar_date(word))
             {
                 "[redacted]"
             } else {
@@ -773,13 +959,29 @@ pub fn search_text(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-        .chars()
-        .take(1800)
-        .collect()
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_calendar_dates_and_long_constraints_without_leaking_identifiers() {
+        let dates = "(2028-02-29), 12/02/2027 31.12.2027 02/28/2027";
+        assert_eq!(search_text(dates), dates);
+        for word in [
+            "29/02/2027",
+            "12345678",
+            "ID2027-02-12",
+            "a@b.com",
+            "https://example.org/2027-01-01",
+            "+123456789",
+        ] {
+            assert_eq!(search_text(word), "[redacted]");
+        }
+        assert!(
+            search_text(&format!("{} avoid taxis", "travel ".repeat(500))).ends_with("avoid taxis")
+        );
+    }
 
     #[test]
     fn estimate_uses_cached_rates_and_counts_only_billable_search_actions() {
@@ -846,6 +1048,56 @@ mod tests {
         assert_eq!(remaining_budget(&db, &c, end)?, 50_000_000);
         Ok(())
     }
+    #[test]
+    fn specialist_waits_for_temporary_reservations_and_respects_lead_funds() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("helper-budget-test-{}", crate::nonce()?));
+        std::fs::create_dir(&dir)?;
+        let db = Store::new(dir.join("test.sqlite"))?;
+        let config = Config {
+            private_request_cents: 300,
+            ..Config::default()
+        };
+        let pool = ResearchPool::new(2, 600_000);
+        let api = Api::new("dummy".into(), "dummy".into())?;
+        let worker = || {
+            Model::new(&api, &config, &db)
+                .for_job(42)
+                .for_investigation(&pool)
+        };
+        let first = worker();
+        let pricing = rates(&config.research_model).unwrap();
+        let (id, ticket) = first.reserve_research(
+            &mut json!({}),
+            &pricing,
+            SEARCH_INPUT_RESERVE,
+            300_000,
+            true,
+        )?;
+        assert!(first.available()? >= 900_000);
+        assert!(first.available()? < 1_270_000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| -> Result<()> {
+            scope.spawn(|| {
+                let ready = worker().room_for_private_search(300_000);
+                tx.send(ready).unwrap();
+            });
+            let waiting = rx.recv_timeout(Duration::from_millis(50));
+            first.charge(id, 100_000)?;
+            drop(ticket);
+            assert!(matches!(
+                waiting,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(rx.recv_timeout(Duration::from_secs(3))??);
+            Ok(())
+        })?;
+        // Settled spend cannot be borrowed from the lead's reserve.
+        first.charge(id, 1_000_000)?;
+        assert!(!worker().room_for_private_search(300_000)?);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn budget_reservations_persist_and_hold_capacity() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("helper-budget-test-{}", crate::nonce()?));

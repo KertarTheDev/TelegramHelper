@@ -43,7 +43,7 @@ The container mounts credentials read-only under `/run/secrets`. Paste the disco
 
 ### Budget and upgrade settings
 
-For existing installations, use the [upgrade guide](upgrade.md) to generate and check a candidate configuration before restarting. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
+For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0 to 0.4.0. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
 
 ```toml
 budget_cents = 10000
@@ -65,7 +65,7 @@ docker compose up -d --force-recreate helper
 docker compose logs --tail=50 helper
 ```
 
-Send a text question, a photo, and a voice note. Schedule a test reminder, restart Helper, and check delivery in the DM. Use `/remind task and date/time` if clarification is needed, and `/reminders` to list or cancel pending reminders.
+Send a text question, a photo, and a voice note. Schedule a test reminder, restart Helper, and check delivery in the DM. Try `/remind Water the fern in 5 hours`. The countdown starts when you send the Telegram message and runs for five elapsed hours, even across a daylight-saving change. You don’t need to specify a time zone. The receipt shows the due time in your configured zone. For a clock time such as “tomorrow at 09:00”, Helper uses `timezone` unless you specify another zone. Use `/reminders` to list or cancel pending reminders.
 
 ## Enable private topics and memory
 
@@ -80,9 +80,11 @@ Edit `$HELPER_HOME/config.toml` to change the settings below. See [config.exampl
 | `private_model` | `gpt-6.3-astra` | Answers |
 | `intent_model`, `extract_model` | `gpt-6-luna` | Routing, notes and reminders |
 | `vision_model`, `context_model` | `gpt-6.3-astra` | Photo analysis and image briefs |
-| `research_model` | `gpt-6.3-astra` | Research planning, hosted web search and synthesis |
+| `research_model` | `gpt-6.3-astra` | Research lead, specialists, hosted web search and review |
 | `routine_effort` | `low` | Routing, notes and reminders |
-| `reasoning_effort` | `medium` | Answers, research, photo analysis and image briefs |
+| `reasoning_effort` | `medium` | Answers, ordinary research, specialists, hosted searches, photo analysis and image briefs |
+| `complex_research_effort` | `high` | Lead researcher and independent review on complex requests |
+| `research_parallelism` | `3` | Maximum simultaneous specialist investigations per request |
 | `image_model`, `image_quality` | `gpt-image-2.6-sunburst`, `high` | Image generation and editing |
 | `decisions_enabled` | `false` | Optional Luna routing shortcut on short inputs |
 
@@ -91,6 +93,18 @@ Reasoning effort and image quality are independent. Each accepts `low`, `medium`
 Set `private_history_tokens` between 0 (off) and 1050000 (default). [Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) accepts up to 922,000 input tokens. Helper leaves space for the current request, instructions and photos. The default US$10 cap allows about 471,000 history tokens for a typical two-call follow-up. Long-context prices apply above 272,000 input tokens per call. Monthly allocations and per-request limits still apply.
 
 Use `/status` in the topic to see the estimated tokens, effective limit, message count and photo availability. Helper retains the newest complete messages for up to seven days, including transcripts, forwarded references, photo captions, generated image briefs and confirmed replies. Each split answer contributes its actual text. Links have no separate history quota. Helper splits the first four messages by source for previews, then groups further cited paragraphs by length. Vision and editing can use the latest eligible photo or an explicit reply to a same-topic photo. Web research receives a standalone query without the conversation. Control commands, alerts and scheduled notifications stay outside the window.
+
+## Research and follow-ups
+
+Ask normally, use the Research button, or send `/research` followed by a question. For example, ask “Plan a morning in London for two adults on 2027-02-12. Check official opening times, avoid taxis and keep admissions under £100.” In the same topic, ask “Move it to the following Friday and finish by noon.” A tool-free routing call resolves relevant details, including dates and changes, before a web search. Helper asks for essential missing information when needed. With memory enabled, a follow-up can also use the last research job’s evidence from the same topic for up to 24 hours as leads for fresh searches.
+
+Simple questions go straight to search. For complex questions the lead researcher can assign independent questions to specialists. Each has a separate context and can search repeatedly. For example, when comparing laptops, one specialist might check exact model variants while others compare seller offers and warranty exclusions. The lead sees cited findings, alternatives, reasons for rejecting options and gaps. It can reopen an investigation during the request, check sources itself and ask new questions. A separate review checks the answer against the evidence.
+
+Set `research_parallelism = 1` to run investigations sequentially. Larger batches run in groups. This setting controls simultaneous work only. All specialists share one request budget with the lead and reviewer. With limited funds the lead can search directly. Use `/status` to see the model, effort and concurrency settings.
+
+Longer requests show a temporary progress draft in the topic. It lists the stage, assignments, lookups and evidence count. Research continues if the Telegram client cannot display drafts. No fixed deadline, source count or turn count ends a research job. The configured per-request and monthly allocations still apply. Helper reserves funds before each call and leaves room to write up results, so it can finish before spending the full amount. If a further lookup no longer fits, the specialist reports its existing evidence and flags any gaps for the lead. A follow-up message starts a separate request with its own spending cap.
+
+Check exact prices, availability and changing schedules on the linked sites before booking. A partial result identifies a problem with an investigation, its citations, synthesis or review. Helper keeps usable findings from other investigations. Existing v0.3.0 configurations pick up `complex_research_effort` and `research_parallelism` automatically. No database or configuration migration is needed for this change.
 
 ## Image and voice requests
 

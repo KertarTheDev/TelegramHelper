@@ -11,7 +11,8 @@ in the bot’s private chat.
 
 Ask a question, send a photo or record a voice note. Helper checks current
 information with web search and cites its sources. It schedules clear reminders
-immediately and asks about missing details. It deletes a voice message only
+immediately and asks about missing details. “In five hours” counts from the
+Telegram message timestamp, even across clock changes. It deletes a voice message only
 after Telegram confirms delivery of the transcript.
 
 ## Private conversations
@@ -23,9 +24,19 @@ editing. Use `/edit` to change it. To keep the brief and corrections while
 discarding an edit, ask for a fresh image from scratch in that topic.
 
 Research, answers, photo analysis and image briefs use GPT-6.3 Astra with
-medium reasoning. Routing, notes and reminders use GPT-6 Luna with low effort.
+medium reasoning by default. Complex research uses high effort for planning,
+reasoning and review. Routing, notes and reminders use GPT-6 Luna with low effort.
 Image generation and editing use GPT-Image-2.6 Sunburst at high quality. See the
 [model and memory settings](docs/setup.md#models-and-topic-context) to change them.
+
+Use `/research` or ask in your own words. For a complex question, Helper can
+investigate several parts in parallel. For example, it can check competing
+products, compare delivered prices and revisit a seller’s warranty terms.
+The lead researcher compares cited findings, explains trade-offs and flags
+gaps. A separate review checks the answer against the evidence. Helper shows
+progress in the topic and carries relevant constraints into follow-ups.
+[Research settings](docs/setup.md#research-and-follow-ups) control concurrency
+and spending across the whole request.
 
 Long answers are split into ordered messages. Research answers include clickable
 citations and request Telegram previews for verified links. Forwarded recordings
@@ -34,10 +45,10 @@ Long transcripts arrive as text files.
 
 ## Upgrading
 
-Follow the [Ubuntu upgrade and rollback guide](docs/upgrade.md). The
-`migrate-config` command prepares a new file with the current model defaults
-while preserving your IDs, time zone, renewal settings and budget caps. Review
-it and back up SQLite before switching. New installations default to a US$50
+Follow the [Ubuntu upgrade and rollback guide](docs/upgrade.md). When upgrading
+from 0.3.0 to 0.4.0, keep the existing configuration and database. Earlier
+installations can use `migrate-config` to prepare a candidate configuration.
+Back up SQLite before switching. New installations default to a US$50
 Helper allowance within a US$100 monthly total.
 
 ## Get started

@@ -31,6 +31,8 @@ struct Config {
     private_history_tokens: usize,
     reasoning_effort: String,
     routine_effort: String,
+    complex_research_effort: String,
+    research_parallelism: usize,
     image_quality: String,
     intent_model: String,
     context_model: String,
@@ -58,6 +60,8 @@ impl Default for Config {
             private_history_tokens: model::CONTEXT_WINDOW,
             reasoning_effort: "medium".into(),
             routine_effort: "low".into(),
+            complex_research_effort: "high".into(),
+            research_parallelism: 3,
             image_quality: "high".into(),
             intent_model: "gpt-6-luna".into(),
             context_model: "gpt-6.3-astra".into(),
@@ -93,15 +97,22 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.research_parallelism == 0 {
+            return Err("research_parallelism must be positive".into());
+        }
         if !model::supports_image_model(&self.image_model) {
             return Err("image_model has no local pricing profile".into());
         }
         if self.private_history_tokens > model::CONTEXT_WINDOW {
             return Err("private_history_tokens exceeds the model context window".into());
         }
-        if ![&self.reasoning_effort, &self.routine_effort]
-            .iter()
-            .all(|effort| matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max"))
+        if ![
+            &self.reasoning_effort,
+            &self.routine_effort,
+            &self.complex_research_effort,
+        ]
+        .iter()
+        .all(|effort| matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max"))
         {
             return Err("invalid reasoning effort".into());
         }
@@ -123,7 +134,7 @@ impl Config {
                 return Err("model has no local pricing profile".into());
             }
         }
-        if !(1..=2500).contains(&self.private_request_cents) {
+        if !(1..=i64::MAX / 10_000).contains(&self.private_request_cents) {
             return Err("invalid per-request budget limits".into());
         }
         if self.owner_user_id <= 0
@@ -314,10 +325,16 @@ retired_option=true
             assert_eq!(cfg.private_history_tokens, 1_050_000);
             assert_eq!(cfg.private_model, "gpt-6.3-astra");
             assert_eq!(cfg.reasoning_effort, "medium");
+            assert_eq!(cfg.complex_research_effort, "high");
+            assert_eq!(cfg.research_parallelism, 3);
             assert_eq!(cfg.routine_effort, "low");
             assert_eq!(cfg.intent_model, "gpt-6-luna");
             assert_eq!(cfg.extract_model, "gpt-6-luna");
         }
+        c.research_parallelism = 0;
+        assert!(c.validate().is_err());
+        c.research_parallelism = 1;
+        c.validate().unwrap();
         let stamp = |date: &str| {
             chrono::DateTime::parse_from_rfc3339(date)
                 .unwrap()

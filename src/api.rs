@@ -13,6 +13,7 @@ use std::{
 #[derive(Clone)]
 pub struct Api {
     client: Client,
+    research_client: Client,
     telegram: String,
     telegram_base: String,
     openai: String,
@@ -68,15 +69,18 @@ impl Failure {
 
 impl Api {
     pub fn new(telegram: String, openai: String) -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(90))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .retry(reqwest::retry::never())
-            .build()?;
+        let client = || {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .retry(reqwest::retry::never())
+        };
         Ok(Self {
-            client,
+            // Keep the connect timeout and TCP keepalives. A non-streamed
+            // generation may stay silent until the entire response is ready.
+            research_client: client().build()?,
+            client: client().timeout(Duration::from_secs(90)).build()?,
             telegram,
             telegram_base: "https://api.telegram.org".into(),
             openai,
@@ -183,6 +187,15 @@ impl Api {
             request = request.json(&body);
         }
         response(request).await
+    }
+    pub async fn research_response(&self, endpoint: &str, payload: Value) -> Result<Value> {
+        response(
+            self.research_client
+                .post(format!("{}/{endpoint}", self.openai_base))
+                .bearer_auth(&self.openai)
+                .json(&payload),
+        )
+        .await
     }
     pub async fn oa(&self, endpoint: &str, payload: Value) -> Result<Value> {
         response(

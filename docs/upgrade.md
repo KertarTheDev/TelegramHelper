@@ -29,14 +29,27 @@ git rev-parse HEAD > "$BACKUP/commit"
 cp -p "$HELPER_HOME/config.toml" "$BACKUP/config.toml"
 docker inspect --format '{{.Config.Image}}' "$CID" > "$BACKUP/image-name"
 docker image tag "$(docker inspect --format '{{.Image}}' "$CID")" "helper-rollback:${BACKUP##*/}"
-git fetch origin main
-git switch --detach origin/main
-docker compose build helper
+git fetch origin tag v0.4.0 &&
+  git switch --detach v0.4.0 &&
+  docker compose build helper
 ```
 
 Save the printed backup path. The old container keeps running during the build. If the build fails, leave it running and investigate before continuing.
 
-## 3. Prepare and check the new settings
+## 3. Verify the settings
+
+### From 0.3.0 (commit `ecba9ca`)
+
+Keep your existing configuration and schema version 5. Helper reads the new settings from defaults, with up to three simultaneous investigations and high effort for complex planning and review. Each request keeps its existing spending cap across all investigations.
+
+```bash
+cp -p "$BACKUP/config.toml" "$BACKUP/next.toml" &&
+  docker compose run --rm -T --no-deps helper doctor
+```
+
+After **Telegram and OpenAI checks passed**, continue to step 4. The copy preserves all settings, including custom models.
+
+### From older versions
 
 ```bash
 docker compose run --rm -T --no-deps helper migrate-config > "$BACKUP/next.toml" &&
@@ -59,7 +72,7 @@ Continue only after **Telegram and OpenAI checks passed**.
 
 ## 4. Back up SQLite and switch versions
 
-Wait for any active replies to finish. The following commands stop the poller before copying the entire data directory, including any SQLite WAL and SHM files. If the copy fails, the previous container can be restarted with `docker compose start helper` before changing the configuration. The first start upgrades the schema to version 5, removes retired tables and cancels obsolete queued work. The old binary cannot open this schema. Keep the full backup.
+Wait for any active replies to finish. The following commands stop the poller before copying the entire data directory, including any SQLite WAL and SHM files. If the copy fails, the previous container can be restarted with `docker compose start helper` before changing the configuration. For installations older than 0.3.0, the first start upgrades the schema to version 5, removes retired tables and cancels obsolete queued work. Binaries older than 0.3.0 cannot open this schema. Keep the full backup.
 
 ```bash
 docker compose stop helper &&
@@ -70,7 +83,7 @@ docker compose ps
 docker compose logs --tail=50 helper
 ```
 
-Check for one running container and the startup message. In the owner DM, send `/status` and `/reminders`. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
+Check for one running container and the startup message. In the owner DM, send `/status` and `/reminders`. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Check the parallel investigation setting in `/status`. Try a short reminder such as “Remind me in five minutes to check the upgrade”. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
 
 ## Roll back if needed
 
