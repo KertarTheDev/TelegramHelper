@@ -484,3 +484,167 @@ fn keyboard_upgrade_only_once_in_existing_owner_dm() -> Result<()> {
     }
     Ok(())
 }
+
+fn telegram_ok(result: Value) -> (u16, Value) {
+    (200, json!({"ok":true,"result":result}))
+}
+
+#[tokio::test]
+async fn native_menu_only_in_owner_dm_and_all_entries_match_keyboard() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = telegram_ok(json!({"id":101,"type":"private"}));
+    let (base, server) = mock_http(
+        [
+            owner.clone(),
+            telegram_ok(json!([])),
+            telegram_ok(json!(true)),
+            telegram_ok(json!({"type":"default"})),
+            telegram_ok(json!(true)),
+            telegram_ok(json!({"has_topics_enabled":false})),
+            telegram_ok(json!({"has_topics_enabled":false})),
+        ],
+        move |i, request, body| {
+            let method = [
+                "getChat",
+                "getMyCommands",
+                "setMyCommands",
+                "getChatMenuButton",
+                "setChatMenuButton",
+                "getMe",
+                "getMe",
+            ][i];
+            assert!(request.contains(&format!("/{method} ")));
+            match i {
+                0 | 3 => assert_eq!(*body, json!({"chat_id":101})),
+                1 | 2 => {
+                    assert_eq!(body["scope"], json!({"type":"chat","chat_id":101}));
+                    if i == 2 {
+                        tx.send(body["commands"].clone()).unwrap();
+                    }
+                }
+                4 => assert_eq!(
+                    *body,
+                    json!({"chat_id":101,"menu_button":{"type":"commands"}})
+                ),
+                _ => (),
+            }
+        },
+    )?;
+    f.api.use_mock_telegram(base);
+    menu::install_commands(f.api.clone(), f.config.owner_chat_id).await;
+    let commands = rx.try_recv()?;
+    let commands = commands.as_array().unwrap();
+    assert_eq!(commands.len(), 10);
+    let home = menu::home(&f.config, 7);
+    for (i, entry) in commands.iter().enumerate() {
+        let name = entry["command"].as_str().unwrap();
+        assert_eq!(
+            name,
+            [
+                "research",
+                "photo",
+                "image",
+                "edit",
+                "note",
+                "transcribe",
+                "remind",
+                "reminders",
+                "status",
+                "new"
+            ][i]
+        );
+        let label = home["reply_markup"]["keyboard"][i / 2][i % 2]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(entry["description"], label);
+        let id = 10 + i as i64;
+        let response = control(&f, message(id, &format!("/{name}"))).await?;
+        assert_eq!(response["message_thread_id"], 7);
+        assert_eq!(response, control(&f, message(id + 10, label)).await?);
+    }
+    server.join().unwrap();
+    assert!(f.db.job(JobLane::Request)?.is_none());
+    assert_eq!(
+        f.db.conn()?
+            .query_row("SELECT count(*) FROM usage", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+
+    // Startup with matching settings makes no changes.
+    let (base, server) = mock_http(
+        [
+            owner,
+            telegram_ok(json!(commands)),
+            telegram_ok(json!({"type":"commands"})),
+        ],
+        |i, req, _| {
+            assert!(req.contains(["/getChat ", "/getMyCommands ", "/getChatMenuButton "][i]))
+        },
+    )?;
+    f.api.use_mock_telegram(base);
+    menu::install_commands(f.api.clone(), 101).await;
+    server.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_menu_rechecks_after_backoff_and_never_registers_in_wrong_chat() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let (base, server) = mock_http(
+        [
+            (429, json!({"ok":false,"parameters":{"retry_after":1}})),
+            telegram_ok(json!({"id":101,"type":"group"})),
+            telegram_ok(json!({"id":102,"type":"private"})),
+            (403, json!({"ok":false})),
+        ],
+        |_, req, body| {
+            assert!(req.contains("/getChat "));
+            assert_eq!(*body, json!({"chat_id":101}));
+        },
+    )?;
+    f.api.use_mock_telegram(base);
+    let start = Instant::now();
+    for _ in 0..3 {
+        menu::install_commands(f.api.clone(), 101).await;
+    }
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    server.join().unwrap();
+    let home = control(&f, message(1, "/menu")).await?;
+    assert_eq!(home["reply_markup"]["is_persistent"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_commands_preserve_arguments_and_do_not_trust_forwarded_text() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut forwarded = message(1, "/image");
+    forwarded["message"]["forward_origin"] = json!({"type":"user"});
+    let mut wrong = message(2, "/research");
+    wrong["message"]["from"]["id"] = json!(102);
+    f.db.ingest(
+        &f.config,
+        &[
+            forwarded,
+            wrong,
+            message(3, "/image blue boat"),
+            message(4, "/note buy milk"),
+            message(5, "/research pricing"),
+            message(6, "/remind in two hours"),
+            message(7, "/edit add rain"),
+        ],
+    )?;
+    assert!(f.db.job(JobLane::Control)?.is_none());
+    for id in [1, 3, 4, 5, 6, 7] {
+        let j = f.db.job(JobLane::Request)?.unwrap();
+        assert_eq!(j.event["update_id"], id);
+    }
+    assert!(f.db.job(JobLane::Request)?.is_none());
+    let mut main = message(8, "/image ");
+    main["message"]["message_thread_id"] = Value::Null;
+    let reply = control(&f, main).await?;
+    assert_eq!(reply["text"], Prompt::Draw.question());
+    assert!(reply["message_thread_id"].is_null());
+    assert_eq!(reply["reply_markup"]["force_reply"], true);
+    Ok(())
+}

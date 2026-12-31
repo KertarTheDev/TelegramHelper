@@ -70,6 +70,8 @@ pub async fn discover(api: &Api, kind: Option<&str>) -> Result<()> {
 pub async fn run(api: Api, cfg: Config, db: Store) -> Result<()> {
     db.purge()?;
     menu::install_on_upgrade(&db, &cfg)?;
+    // Menu configuration must never hold up polling or reminder delivery.
+    tokio::spawn(menu::install_commands(api.clone(), cfg.owner_chat_id));
     let model = Model::new(&api, &cfg, &db);
     eprintln!("Helper started");
     #[cfg(unix)]

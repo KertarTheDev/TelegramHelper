@@ -43,7 +43,7 @@ The container mounts credentials read-only under `/run/secrets`. Paste the disco
 
 ### Budget and upgrade settings
 
-For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0, 0.4.0, 0.5.0, 0.6.0 or 0.6.1 to 0.7.0. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
+For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.6.1 or 0.7.0 to 0.7.1. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
 
 ```toml
 budget_cents = 10000
@@ -116,13 +116,25 @@ Check exact prices, availability and changing schedules on the linked sites befo
 
 ## Telegram shortcuts
 
+Tap **Menu** beside the input field for the ten commands, even when Telegram
+hides the reply keyboard. Selecting `/research` asks what to investigate.
+Sending `/research <question>` starts research directly. You can still type
+or speak normally.
+
+On startup Helper checks the owner DM and synchronizes its command list and
+Menu button in the background. It replaces any existing language-independent
+commands or custom Web App button for that chat. Bot-wide defaults and
+language-specific lists are unchanged. No BotFather changes are required.
+Look for `Telegram owner menu ready` in the logs. If Telegram still shows the
+previous list, reopen the chat or restart the Telegram app.
+
 Helper sends a persistent ten-button keyboard with `/start`, new topics and
 ordinary answers. When upgrading an existing chat with a delivered budget
 panel, Helper sends one silent message to install the keyboard. Telegram
 controls when it appears. Hide the typing keyboard or tap the keyboard icon
 beside the message box. Use `/menu` or `/help` to restore missing shortcuts.
 
-Tapping a shortcut sends its exact label as a message. Typing the same label
+Tapping a reply keyboard shortcut sends its exact label as a message. Typing the same label
 including the icon also activates it. Forwarded labels remain references.
 Old inline shortcuts still work. Reminder cancellation buttons stay under
 the relevant messages.

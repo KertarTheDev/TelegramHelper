@@ -1,10 +1,12 @@
 use crate::{
     Config, Result,
+    api::{Api, Failure},
     model::Model,
     store::{Job, Store, dm_payload, private_topic, send},
 };
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Prompt {
@@ -62,6 +64,84 @@ const SHORTCUTS: &[(&str, &str, Action)] = &[
     ("new", "💬 New topic", New),
 ];
 
+// Keep "draw" in callbacks and saved prompt keys, but advertise the existing
+// /image command so the same entry also accepts an inline description.
+fn command_name(name: &str) -> &str {
+    match name {
+        "draw" => "image",
+        _ => name,
+    }
+}
+
+fn native_commands() -> Value {
+    Value::Array(
+        SHORTCUTS
+            .iter()
+            .map(|&(name, label, _)| json!({"command":command_name(name),"description":label}))
+            .collect(),
+    )
+}
+
+// Re-read both settings on restart or after an ambiguous response. Never
+// fall back to Telegram's global scope if the owner chat is unavailable.
+async fn sync_commands(api: &Api, chat_id: i64) -> Result<()> {
+    let target = json!({"chat_id":chat_id});
+    let chat = api.tg("getChat", target.clone()).await?;
+    if chat["id"] != chat_id || chat["type"] != "private" {
+        return Err("unexpected Telegram menu destination".into());
+    }
+    let scope = json!({"type":"chat","chat_id":chat_id});
+    let commands = native_commands();
+    let current = api.tg("getMyCommands", json!({"scope":scope})).await?;
+    if !current.is_array() {
+        return Err("invalid Telegram command list".into());
+    }
+    if current != commands
+        && api
+            .tg("setMyCommands", json!({"scope":scope,"commands":commands}))
+            .await?
+            != true
+    {
+        return Err("Telegram did not confirm owner commands".into());
+    }
+    let button = api.tg("getChatMenuButton", target).await?;
+    match button["type"].as_str() {
+        Some("commands") => Ok(()),
+        Some("default" | "web_app") => {
+            if api
+                .tg(
+                    "setChatMenuButton",
+                    json!({"chat_id":chat_id,"menu_button":{"type":"commands"}}),
+                )
+                .await?
+                != true
+            {
+                return Err("Telegram did not confirm owner menu button".into());
+            }
+            Ok(())
+        }
+        _ => Err("invalid Telegram menu button".into()),
+    }
+}
+
+pub(crate) async fn install_commands(api: Api, chat_id: i64) {
+    for attempt in 0..3 {
+        let Err(error) = sync_commands(&api, chat_id).await else {
+            eprintln!("Telegram owner menu ready");
+            return;
+        };
+        let Some(failure) = error.downcast_ref::<Failure>() else {
+            break;
+        };
+        if attempt == 2 || !matches!(failure.status, 0 | 408 | 429 | 500..=599) {
+            break;
+        }
+        let delay = failure.delay.unwrap_or(2 << attempt).max(1);
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+    eprintln!("Telegram owner menu setup failed. Use /menu to open the keyboard.");
+}
+
 pub(crate) fn action(name: &str) -> Option<(&'static str, Action)> {
     if name == "help" {
         return Some(("help", Help));
@@ -72,28 +152,28 @@ pub(crate) fn action(name: &str) -> Option<(&'static str, Action)> {
         .map(|&(name, _, action)| (name, action))
 }
 
-// Telegram submits a text button as a normal message. Only reserve exact
-// labels in direct text, never captions, forwarded material or transcripts.
+// Only match bare commands or exact keyboard labels in direct owner text.
+// Commands with arguments stay on the normal request path.
 pub(crate) fn command(msg: &Value) -> Option<(&'static str, Action)> {
     if !msg["forward_origin"].is_null() || !msg["via_bot"].is_null() {
         return None;
     }
     let text = msg["text"].as_str()?;
-    match text {
-        "/start" | "/help" | "/menu" => action("help"),
-        "/new" | "/status" | "/reminders" => action(&text[1..]),
-        _ => SHORTCUTS
-            .iter()
-            .find(|(_, label, _)| *label == text)
-            .map(|&(name, _, action)| (name, action)),
+    let command = text.strip_prefix('/').map(str::trim_end);
+    if matches!(command, Some("start" | "help" | "menu")) {
+        return action("help");
     }
+    SHORTCUTS
+        .iter()
+        .find(|&&(name, label, _)| text == label || command == Some(command_name(name)))
+        .map(|&(name, _, action)| (name, action))
 }
 
 pub(crate) fn home(c: &Config, topic: i64) -> Value {
     with_menu(dm_payload(
         c,
         topic,
-        "Send me a question, photo, or voice message. Or choose a shortcut by the message box.\n\nReply to a prompt to use that shortcut. Send /menu to restore the keyboard.",
+        "Send me a question, photo, or voice message. Tap Menu or use the shortcut keyboard.\n\nReply to a prompt to use that shortcut. Send /menu to restore the keyboard.",
     ))
 }
 

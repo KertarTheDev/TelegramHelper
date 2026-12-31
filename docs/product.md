@@ -14,7 +14,7 @@
 | Owner-only research, photo identification, voice transcription and notes, and automatically scheduled reminders delivered in the bot DM | Confirmed |
 | Owner-only image generation and editing initiated with `/image` or `/edit`, with a private budget receipt | Confirmed |
 | Only the owner’s bot DM accepts requests | Confirmed |
-| Telegram shortcuts | Offer ten icon-labeled shortcuts on a persistent Telegram reply keyboard alongside ordinary text and voice requests. Keep reminder cancellation and topic links inline. Scope a selected mode to a direct reply in the same topic. Offer transcription without acting on the spoken request. |
+| Telegram shortcuts | Offer the same ten icon-labeled shortcuts through the native Telegram command menu in the owner DM and the persistent reply keyboard alongside ordinary text and voice requests. Keep reminder cancellation and topic links inline. Scope a selected mode to a direct reply in the same topic. Offer transcription without acting on the spoken request. |
 | Deployment | Docker Compose on an always-on Linux host |
 | Spending | Confirmed US$100 monthly total with US$50 allocated to Helper and a US$10 cap per request. All three limits are configurable. |
 | Renewal date | Operator setting, defaults to the first day of each month at midnight UTC. Explicit fixed grants remain supported. |
