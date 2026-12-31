@@ -69,15 +69,12 @@ and needs no inbound ports.
 
 [Setup guide](docs/setup.md) · [Project documentation](docs/README.md)
 
-## Bot avatars
+## Bot avatar
 
-Choose a profile picture for your bot. Open a full-size PNG below, save it,
-then use `/setuserpic` in BotFather to upload it.
+<img src="assets/helper-avatar.png" width="144" alt="Smiling robot with twin antennas and coral shoulders">
 
-| A · Twin antennas | B · Coral helmet | C · Friendly wave |
-| :---: | :---: | :---: |
-| <img src="assets/helper-avatar.png" width="144" alt="Smiling robot with twin antennas and coral shoulders"> | <img src="assets/helper-avatar-coral.png" width="144" alt="Smiling robot in a coral helmet with a gold antenna"> | <img src="assets/helper-avatar-wave.png" width="144" alt="Robot waving beneath a gold star"> |
-| [Full-size PNG](https://raw.githubusercontent.com/KertarTheDev/TelegramHelper/main/assets/helper-avatar.png) | [Full-size PNG](https://raw.githubusercontent.com/KertarTheDev/TelegramHelper/main/assets/helper-avatar-coral.png) | [Full-size PNG](https://raw.githubusercontent.com/KertarTheDev/TelegramHelper/main/assets/helper-avatar-wave.png) |
+Save the [full-size PNG](https://raw.githubusercontent.com/KertarTheDev/TelegramHelper/main/assets/helper-avatar.png)
+and use `/setuserpic` in BotFather to upload it to your bot profile.
 
 ## Languages
 
