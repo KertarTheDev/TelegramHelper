@@ -55,7 +55,7 @@ Helper allowance within a US$100 monthly total.
 
 ## Get started
 
-An optional [owl avatar](assets/helper-avatar.png) is available for your bot profile.
+An optional [friendly assistant avatar](assets/helper-avatar.png) is available for your bot profile.
 
 Clone the repository on an always-on Linux host with Docker Compose. Follow the
 setup guide to register the bot with BotFather, create an OpenAI API project key,
