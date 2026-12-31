@@ -19,7 +19,9 @@ after Telegram confirms delivery of the transcript.
 
 Continue in the same topic to keep the last seven days of conversation within
 a token budget. Use `/status` to see the estimated history, available photo,
-model and reasoning effort. Reply to a photo to select it for analysis or
+model and reasoning effort. You can also check how many input tokens Helper
+reused and whether [prompt caching](docs/setup.md#prompt-caching) saved money
+after write costs. Reply to a photo to select it for analysis or
 editing. Use `/edit` to change it. To keep the brief and corrections while
 discarding an edit, ask for a fresh image from scratch in that topic.
 
@@ -46,12 +48,14 @@ Long transcripts arrive as text files.
 ## Upgrading
 
 Follow the [Ubuntu upgrade and rollback guide](docs/upgrade.md). When upgrading
-from 0.3.0 to 0.4.0, keep the existing configuration and database. Earlier
+from 0.3.0 or 0.4.0 to 0.5.0, keep the existing configuration and database. Earlier
 installations can use `migrate-config` to prepare a candidate configuration.
 Back up SQLite before switching. New installations default to a US$50
 Helper allowance within a US$100 monthly total.
 
 ## Get started
+
+An optional [owl avatar](assets/helper-avatar.png) is available for your bot profile.
 
 Clone the repository on an always-on Linux host with Docker Compose. Follow the
 setup guide to register the bot with BotFather, create an OpenAI API project key,

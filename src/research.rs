@@ -364,8 +364,8 @@ impl AgentModel for Controller<'_> {
                 // Recover from failed or unaffordable investigations directly.
                 body["tool_choice"] = json!({"type":"function","name":"search_web"});
             }
-            // Count the complete controller request once, including all tool
-            // definitions. Removing tools below only reduces its input cost.
+            // Keep the tool definitions stable for the lifetime of this journal.
+            // Limit calls through tool_choice to preserve reusable prefixes.
             let input = self.handle.block_on(self.model.research_input(&body))?;
             progress.headroom = self.model.synthesis_reserve(input)?;
             if progress.failure.is_none()
@@ -379,11 +379,16 @@ impl AgentModel for Controller<'_> {
                         .model
                         .room_for_private_search(progress.headroom.saturating_mul(3))?
                 {
-                    if let Some(tools) = body["tools"].as_array_mut() {
-                        tools.retain(|tool| tool["name"] != "investigate");
-                    }
                     if body["tool_choice"]["name"] == "investigate" {
                         body["tool_choice"]["name"] = json!("search_web");
+                    } else if body["tool_choice"].is_null() {
+                        let allowed = definitions
+                            .iter()
+                            .filter(|d| d["name"] != "investigate")
+                            .map(|d| json!({"type":"function","name":d["name"]}))
+                            .collect::<Vec<_>>();
+                        body["tool_choice"] =
+                            json!({"type":"allowed_tools","mode":"auto","tools":allowed});
                     }
                 }
                 progress.notify("Evaluating the evidence");
@@ -395,11 +400,7 @@ impl AgentModel for Controller<'_> {
                 )));
             } else {
                 progress.notify("Writing up available findings");
-                if let Some(map) = body.as_object_mut() {
-                    map.remove("tools");
-                    map.remove("parallel_tool_calls");
-                    map.remove("tool_choice");
-                }
+                body["tool_choice"] = json!("none");
                 body["instructions"] = json!(
                     "Finish with the available evidence. Flag unresolved issues and incomplete coverage explicitly."
                 );

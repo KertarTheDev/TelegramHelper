@@ -43,7 +43,7 @@ The container mounts credentials read-only under `/run/secrets`. Paste the disco
 
 ### Budget and upgrade settings
 
-For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0 to 0.4.0. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
+For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0 or 0.4.0 to 0.5.0. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
 
 ```toml
 budget_cents = 10000
@@ -90,9 +90,17 @@ Edit `$HELPER_HOME/config.toml` to change the settings below. See [config.exampl
 
 Reasoning effort and image quality are independent. Each accepts `low`, `medium`, `high`, `xhigh` or `max` with the default models. Higher settings can take longer and spend more. Speech uses GPT-Audio-1.5 with Alloy and transcription uses GPT-Transcribe.
 
-Set `private_history_tokens` between 0 (off) and 1050000 (default). [Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) accepts up to 922,000 input tokens. Helper leaves space for the current request, instructions and photos. The default US$10 cap allows about 471,000 history tokens for a typical two-call follow-up. Long-context prices apply above 272,000 input tokens per call. Monthly allocations and per-request limits still apply.
+Set `private_history_tokens` between 0 (off) and 1050000 (default). [Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) accepts up to 922,000 input tokens. Helper leaves space for the current request, instructions and photos. With the default models and US$10 available, a text follow-up can include up to 584,944 history tokens. Photos, a smaller remaining allocation or large new inputs can reduce this. Long-context prices apply above 272,000 input tokens per call. Monthly allocations and per-request limits still apply.
 
 Use `/status` in the topic to see the estimated tokens, effective limit, message count and photo availability. Helper retains the newest complete messages for up to seven days, including transcripts, forwarded references, photo captions, generated image briefs and confirmed replies. Each split answer contributes its actual text. Links have no separate history quota. Helper splits the first four messages by source for previews, then groups further cited paragraphs by length. Vision and editing can use the latest eligible photo or an explicit reply to a same-topic photo. Web research receives a standalone query without the conversation. Control commands, alerts and scheduled notifications stay outside the window.
+
+## Prompt caching
+
+Helper sends the topic’s messages in chronological order and appends your new question. OpenAI can reuse the matching beginning of a conversation or an investigation. Each research specialist keeps its own history and shares the same API key. Changing models, trimming old messages or compacting a long investigation can reduce reuse. The seven-day topic history remains available in SQLite independently of the prompt cache.
+
+The optional `prompt_cache_ttl` setting defaults to `"30m"`. Choose `"12h"` if you often return to long topics several hours later. The longer lifetime costs more to write. Both settings apply to eligible reusable requests. For one-off calls such as independent reviews, or if a cache write would exceed the budget, Helper can skip writes. The [OpenAI prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching/) explains eligibility and minimum lifetimes.
+
+Use `/status` to see how many input tokens were reused and written across all topics and research workers in the current budget period. The percentage is the share of metered Responses input tokens reused. Net savings compare the estimated input charges with ordinary uncached pricing, including the cost of writes. A topic you visit only once can add cost. Statistics begin with the upgrade and older ledger entries stay unchanged. No configuration migration is required.
 
 ## Research and follow-ups
 

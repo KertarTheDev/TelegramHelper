@@ -1,9 +1,11 @@
+mod cache;
 use crate::{
     Config, Result,
     api::{Api, Failure, decode_image},
     now,
     store::{Store, dm},
 };
+pub use cache::CacheTtl;
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::{
@@ -60,6 +62,7 @@ pub enum ResearchCall {
     Hosted { synthesis: i64 },
 }
 
+#[derive(Clone, Copy)]
 pub enum Task {
     Route,
     Extract,
@@ -148,13 +151,25 @@ impl ResearchPool {
         }
     }
 }
-struct InFlight<'a>(&'a ResearchPool);
+struct InFlight<'a>(Option<&'a ResearchPool>);
+impl InFlight<'_> {
+    // A concurrent admission must observe the old reservation and active
+    // count together, or the settled charge and reduced active count together.
+    // Otherwise it can take the just-released funds as the last free worker.
+    fn settle<T>(&mut self, update: impl FnOnce() -> T) -> T {
+        let Some(pool) = self.0.take() else {
+            return update();
+        };
+        let mut active = pool.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let result = update();
+        *active -= 1;
+        pool.settled.notify_all();
+        result
+    }
+}
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.0.in_flight.lock() {
-            *active -= 1;
-            self.0.settled.notify_all();
-        }
+        self.settle(|| ());
     }
 }
 
@@ -167,21 +182,12 @@ pub struct Model<'a> {
     request: Option<(i64, i64)>,
 }
 
+#[derive(Clone, Copy)]
 struct Pricing {
-    ceiling_input: i64,
-    ceiling_output: i64,
     input: i64,
     cached: i64,
     output: i64,
-}
-impl Pricing {
-    fn reserve_cost(&self, input: i64, output: i64) -> i64 {
-        if input > LONG_INPUT {
-            input * self.ceiling_input * 2 + (output * self.ceiling_output * 3 + 1) / 2
-        } else {
-            input * self.ceiling_input + output * self.ceiling_output
-        }
-    }
+    cache: Option<CacheTtl>,
 }
 
 pub fn supports_text_model(model: &str) -> bool {
@@ -192,6 +198,10 @@ pub fn supports_text_model(model: &str) -> bool {
 // Leave space for instructions, the new request and a possible vision input.
 // The actual ledger is still checked separately before each generation.
 pub fn history_limit(c: &Config, photo: bool) -> usize {
+    history_limit_with_budget(c, photo, c.private_request_cents * 10_000)
+}
+pub fn history_limit_with_budget(c: &Config, photo: bool, available: i64) -> usize {
+    let budget = available.min(c.private_request_cents * 10_000);
     if !c.memory_enabled() {
         return 0;
     }
@@ -214,7 +224,13 @@ pub fn history_limit(c: &Config, photo: bool) -> usize {
         if photo {
             reply = reply.max(vision.reserve_cost(n + extra as i64, PRIVATE_TEXT_OUTPUT));
         }
-        if router.reserve_cost(n, PRIVATE_SCHEMA_OUTPUT) + reply <= c.private_request_cents * 10_000
+        // Leave room for a cold router write. Once its usage is known, the
+        // answer may cache too, or skip writes to retain the larger history.
+        if router
+            .caching(c.prompt_cache_ttl)
+            .reserve_cost(n, PRIVATE_SCHEMA_OUTPUT)
+            + reply
+            <= budget
         {
             low = mid;
         } else {
@@ -225,50 +241,22 @@ pub fn history_limit(c: &Config, photo: bool) -> usize {
 }
 
 fn rates(model: &str) -> Option<Pricing> {
-    // Ceilings are in microdollars per token and stay conservative for the ledger.
-    // Standard-rate estimates are in nanodollars per token.
-    let (ceiling_input, ceiling_output, input, cached, output) = match model {
-        "gpt-6-luna" => (1, 2, 100, 10, 500),
-        "gpt-6.1-terra" => (2, 6, 1_000, 50, 5_000),
-        "gpt-6.2-sol" => (3, 12, 2_000, 100, 10_000),
-        "gpt-6.2-astra" | "gpt-6.3-astra" => (9, 45, 8_000, 400, 40_000),
+    // Standard pricing in nanodollars per token. Write rates depend on TTL.
+    let (input, cached, output) = match model {
+        "gpt-6-luna" => (100, 10, 500),
+        "gpt-6.1-terra" => (1_000, 50, 5_000),
+        "gpt-6.2-sol" => (2_000, 100, 10_000),
+        "gpt-6.2-astra" | "gpt-6.3-astra" => (8_000, 400, 40_000),
         _ => return None,
     };
     Some(Pricing {
-        ceiling_input,
-        ceiling_output,
         input,
         cached,
         output,
+        cache: None,
     })
 }
-fn estimate_responses(p: &Pricing, usage: &Value, search_calls: i64) -> CreditEstimate {
-    let search_cost = search_calls * SEARCH_NANODOLLARS;
-    match (
-        usage["input_tokens"].as_i64(),
-        usage["output_tokens"].as_i64(),
-    ) {
-        (Some(input), Some(output))
-            if (0..=2_000_000).contains(&input) && (0..=200_000).contains(&output) =>
-        {
-            let cached = usage["input_tokens_details"]["cached_tokens"]
-                .as_i64()
-                .unwrap_or(0)
-                .clamp(0, input);
-            CreditEstimate {
-                nanodollars: search_cost
-                    + ((input - cached) * p.input + cached * p.cached)
-                        * if input > LONG_INPUT { 2 } else { 1 }
-                    + output * p.output * if input > LONG_INPUT { 3 } else { 2 } / 2,
-                incomplete: false,
-            }
-        }
-        _ => CreditEstimate {
-            nanodollars: search_cost,
-            incomplete: true,
-        },
-    }
-}
+
 fn search_calls(response: &Value) -> i64 {
     response["output"]
         .as_array()
@@ -471,13 +459,17 @@ impl<'a> Model<'a> {
     fn reserve_research(
         &self,
         body: &mut Value,
-        pricing: &Pricing,
+        pricing: &mut Pricing,
         input: i64,
         headroom: i64,
         hosted: bool,
-    ) -> Result<(i64, Option<InFlight<'_>>)> {
+    ) -> Result<(i64, InFlight<'_>)> {
+        let ordinary = Pricing {
+            cache: None,
+            ..*pricing
+        };
         let minimum =
-            pricing.reserve_cost(input, MIN_OUTPUT) + if hosted { SEARCH_MICROS } else { 0 };
+            ordinary.reserve_cost(input, MIN_OUTPUT) + if hosted { SEARCH_MICROS } else { 0 };
         let mut guard = None;
         let (remaining, protected) = if let Some(pool) = self.pool {
             let (active, room) = pool.admit(self, minimum + headroom)?;
@@ -492,6 +484,12 @@ impl<'a> Model<'a> {
         } else {
             (self.available()?.saturating_sub(headroom), headroom)
         };
+        // Keep room for an answer when the cache write premium would
+        // otherwise leave too little for generation in this worker's share.
+        if pricing.reserve_cost(input, PRIVATE_TEXT_OUTPUT) > remaining {
+            *pricing = ordinary;
+        }
+        body["prompt_cache_options"] = pricing.options();
         // Split variable spend between hosted actions and generation. Spare
         // money after the model output ceiling is available for more actions.
         let variable = remaining.saturating_sub(pricing.reserve_cost(input, 0));
@@ -529,26 +527,34 @@ impl<'a> Model<'a> {
             0
         };
         let id = self.reserve_with_headroom(cost + tools * SEARCH_MICROS, protected)?;
-        let ticket = guard.map(|(pool, mut active)| {
+        let ticket = InFlight(guard.map(|(pool, mut active)| {
             *active += 1;
-            InFlight(pool)
-        });
+            pool
+        }));
         Ok((id, ticket))
     }
 
     pub async fn research_call(&self, mut body: Value, kind: ResearchCall) -> Result<Value> {
         let pricing = rates(body["model"].as_str().unwrap_or_default())
             .ok_or("model has no local pricing ceiling")?;
+        // Reviews, compaction summaries and standalone hosted searches have
+        // no growing history. Avoid paying to write their one-off inputs.
+        let mut pricing = if matches!(kind, ResearchCall::Controller { .. }) {
+            pricing.caching(self.cfg.prompt_cache_ttl)
+        } else {
+            pricing
+        };
         let (input, headroom, hosted) = match kind {
             ResearchCall::Hosted { synthesis } => (SEARCH_INPUT_RESERVE, synthesis, true),
             ResearchCall::Controller { input } => (input, 0, false),
             ResearchCall::Text => (self.research_input(&body).await?, 0, false),
         };
-        let (id, _ticket) = self.reserve_research(&mut body, &pricing, input, headroom, hosted)?;
+        let (id, mut ticket) =
+            self.reserve_research(&mut body, &mut pricing, input, headroom, hosted)?;
         let result = match self.api.research_response("responses", body).await {
             Ok(value) => value,
             Err(err) => {
-                self.handle_request_failure(id, err.as_ref())?;
+                ticket.settle(|| self.handle_request_failure(id, err.as_ref()))?;
                 if err
                     .downcast_ref::<Failure>()
                     .is_some_and(|e| e.status == 400 && e.code == "model context limit exceeded")
@@ -558,18 +564,9 @@ impl<'a> Model<'a> {
                 return Err(err);
             }
         };
-        let usage = &result["usage"];
-        let searches = search_calls(&result);
-        self.add_estimate(estimate_responses(&pricing, usage, searches));
-        if let (Some(i @ 0..=2_000_000), Some(o @ 0..=200_000)) = (
-            usage["input_tokens"].as_i64(),
-            usage["output_tokens"].as_i64(),
-        ) {
-            // Never permit an unmetered loop on an invalid zero usage report.
-            if i + o > 0 {
-                self.charge(id, pricing.reserve_cost(i, o) + searches * SEARCH_MICROS)?;
-            }
-        }
+        ticket.settle(|| {
+            self.settle_response(id, &pricing, &result["usage"], search_calls(&result))
+        })?;
         Ok(result)
     }
 
@@ -582,14 +579,12 @@ impl<'a> Model<'a> {
     ) -> Result<Value> {
         let (model, effort) = task.settings(self.cfg);
         let pricing = rates(model).ok_or("model has no local pricing ceiling")?;
-        // Responses accepts plain text or an array of typed input items.
+        let reusable = input.is_object() && matches!(task, Task::Route | Task::Answer);
         let input = match mode {
             Mode::Image { .. } if input.is_array() => input,
             Mode::Image { .. } => return Err("image requests require typed input items".into()),
-            _ => match input {
-                Value::String(_) => input,
-                data => Value::String(data.to_string()),
-            },
+            _ if input.is_object() => Value::Array(conversation(input)?),
+            _ => input,
         };
         let max_output = match &mode {
             Mode::Schema(_) => PRIVATE_SCHEMA_OUTPUT,
@@ -599,7 +594,7 @@ impl<'a> Model<'a> {
         // ask the provider to count the actual input, including vision tokens.
         let bytes = match mode {
             Mode::Image { text_bytes } => 32000 + text_bytes,
-            _ => input.as_str().unwrap_or_default().len(),
+            _ => input.to_string().len(),
         } + prompt.len()
             + 4096;
         let input_ceiling = if bytes > LONG_INPUT as usize {
@@ -620,8 +615,16 @@ impl<'a> Model<'a> {
         } else {
             bytes as i64
         };
+        let cached = pricing.caching(self.cfg.prompt_cache_ttl);
+        let pricing =
+            if reusable && cached.reserve_cost(input_ceiling, max_output) <= self.available()? {
+                cached
+            } else {
+                pricing
+            };
         let worst = pricing.reserve_cost(input_ceiling, max_output);
         let mut body = json!({"model":model,"instructions":prompt,"input":input,"store":false,"reasoning":{"effort":effort},"max_output_tokens":max_output});
+        body["prompt_cache_options"] = pricing.options();
         match mode {
             Mode::Schema(schema) => {
                 body["text"] = json!({"format":{"type":"json_schema","name":"helper_result","schema":schema,"strict":true}})
@@ -634,16 +637,7 @@ impl<'a> Model<'a> {
             let id = self.reserve(worst)?;
             match self.api.oa("responses", body.clone()).await {
                 Ok(res) => {
-                    let usage = &res["usage"];
-                    self.add_estimate(estimate_responses(&pricing, usage, 0));
-                    if let (Some(i), Some(o)) = (
-                        usage["input_tokens"].as_i64(),
-                        usage["output_tokens"].as_i64(),
-                    ) && (0..=2_000_000).contains(&i)
-                        && (0..=200_000).contains(&o)
-                    {
-                        self.charge(id, pricing.reserve_cost(i, o))?;
-                    }
+                    self.settle_response(id, &pricing, &res["usage"], 0)?;
                     check_response_status(&res)?;
                     return Ok(res);
                 }
@@ -891,6 +885,31 @@ fn check_response_status(response: &Value) -> Result<()> {
         ))),
     }
 }
+// Keep the previous question byte-for-byte identical as it becomes history.
+// User-provided text cannot manufacture a developer or tool message.
+pub fn conversation(mut input: Value) -> Result<Vec<Value>> {
+    let history = input
+        .as_object_mut()
+        .ok_or("Invalid topic input")?
+        .remove("previous_messages")
+        .unwrap_or_else(|| json!([]));
+    let mut items = Vec::new();
+    for row in history.as_array().ok_or("Invalid topic history")? {
+        let text = row["text"].as_str().ok_or("Invalid history content")?;
+        let item = match row["role"].as_str() {
+            Some("user") => {
+                json!({"role":"user","content":json!({"current_request":text}).to_string()})
+            }
+            Some("assistant") => json!({"role":"assistant","content":text}),
+            _ => return Err("Invalid history role".into()),
+        };
+        items.push(item);
+    }
+    // Attach quoted data, current media flags and other variable fields last.
+    items.push(json!({"role":"user","content":input.to_string()}));
+    Ok(items)
+}
+
 pub enum Mode {
     Schema(Value),
     Text,
@@ -990,25 +1009,29 @@ mod tests {
             "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":20},
             "output":[{"type":"web_search_call","action":{"type":"search"}},{"type":"web_search_call","action":{"type":"open_page"}}],
         });
-        let estimate = estimate_responses(&pricing, &response["usage"], search_calls(&response));
-        assert_eq!(estimate.nanodollars, 10_324_000);
-        assert!(!estimate.incomplete);
-        let missing = estimate_responses(&pricing, &Value::Null, search_calls(&response));
-        assert_eq!(missing.nanodollars, SEARCH_NANODOLLARS);
-        assert!(missing.incomplete);
+        let estimate =
+            cache::Meter::parse(&pricing, &response["usage"], search_calls(&response)).unwrap();
+        assert_eq!(estimate.nanos, 10_324_000);
+        assert!(cache::Meter::parse(&pricing, &Value::Null, search_calls(&response)).is_none());
     }
     #[test]
     fn long_context_charges_the_whole_call_and_respects_request_limits() {
         let astra = rates("gpt-6.3-astra").unwrap();
-        assert_eq!(astra.reserve_cost(272000, 2), 272000 * 9 + 90);
-        assert_eq!(astra.reserve_cost(272001, 2), 272001 * 18 + 135);
+        assert_eq!(astra.reserve_cost(272000, 2), 272000 * 8 + 80);
+        assert_eq!(astra.reserve_cost(272001, 2), 272001 * 16 + 120);
         let usage = json!({"input_tokens":272001,"input_tokens_details":{"cached_tokens":1},"output_tokens":2});
         assert_eq!(
-            estimate_responses(&astra, &usage, 0).nanodollars,
+            cache::Meter::parse(&astra, &usage, 0).unwrap().nanos,
             272000 * 16000 + 800 + 120000
         );
         let mut c = Config::default();
-        assert!(history_limit(&c, false) > 450_000);
+        assert_eq!(history_limit(&c, false), 584_944);
+        let smaller = history_limit_with_budget(&c, false, 4_000_000);
+        assert!(smaller < history_limit(&c, false));
+        assert_eq!(history_limit_with_budget(&c, false, 0), 0);
+        c.prompt_cache_ttl = CacheTtl::Hours12;
+        assert!(history_limit(&c, false) < 584_944);
+        c.prompt_cache_ttl = CacheTtl::Minutes30;
         c.intent_model = c.private_model.clone();
         assert_eq!(history_limit(&c, false), 272000 - 8192);
         assert!(history_limit(&c, true) <= history_limit(&c, false));
@@ -1065,10 +1088,10 @@ mod tests {
                 .for_investigation(&pool)
         };
         let first = worker();
-        let pricing = rates(&config.research_model).unwrap();
-        let (id, ticket) = first.reserve_research(
+        let mut pricing = rates(&config.research_model).unwrap();
+        let (id, mut ticket) = first.reserve_research(
             &mut json!({}),
-            &pricing,
+            &mut pricing,
             SEARCH_INPUT_RESERVE,
             300_000,
             true,
@@ -1082,8 +1105,10 @@ mod tests {
                 tx.send(ready).unwrap();
             });
             let waiting = rx.recv_timeout(Duration::from_millis(50));
-            first.charge(id, 100_000)?;
-            drop(ticket);
+            ticket.settle(|| {
+                assert!(pool.in_flight.try_lock().is_err());
+                first.charge(id, 100_000)
+            })?;
             assert!(matches!(
                 waiting,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)

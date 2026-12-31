@@ -29,6 +29,7 @@ struct Config {
     // Older deployments used a message count. Preserve explicit opt-outs.
     private_history_messages: Option<usize>,
     private_history_tokens: usize,
+    prompt_cache_ttl: model::CacheTtl,
     reasoning_effort: String,
     routine_effort: String,
     complex_research_effort: String,
@@ -58,6 +59,7 @@ impl Default for Config {
             private_request_cents: 1000,
             private_history_messages: None,
             private_history_tokens: model::CONTEXT_WINDOW,
+            prompt_cache_ttl: model::CacheTtl::default(),
             reasoning_effort: "medium".into(),
             routine_effort: "low".into(),
             complex_research_effort: "high".into(),
@@ -248,6 +250,7 @@ fn migrate_config(raw: &str) -> Result<String> {
         "period_end",
         "reset_day_utc",
         "private_history_tokens",
+        "prompt_cache_ttl",
     ] {
         if let Some(value) = old.get(key) {
             next.insert(key.into(), value.clone());
@@ -307,6 +310,20 @@ retired_option=true
         let disabled: Config =
             toml::from_str(&migrate_config(&old.replace("messages=30", "messages=0"))?)?;
         assert!(!disabled.memory_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_cache_lifetime_defaults_and_migrates() -> Result<()> {
+        assert_eq!(Config::default().prompt_cache_ttl.label(), "30m");
+        assert!(toml::from_str::<Config>("prompt_cache_ttl = '1d'").is_err());
+        let migrated = migrate_config("owner_chat_id=1\nowner_user_id=1\nprompt_cache_ttl='12h'")?;
+        assert_eq!(
+            toml::from_str::<Config>(&migrated)?
+                .prompt_cache_ttl
+                .label(),
+            "12h"
+        );
         Ok(())
     }
 

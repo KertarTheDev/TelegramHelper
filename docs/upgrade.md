@@ -29,18 +29,21 @@ git rev-parse HEAD > "$BACKUP/commit"
 cp -p "$HELPER_HOME/config.toml" "$BACKUP/config.toml"
 docker inspect --format '{{.Config.Image}}' "$CID" > "$BACKUP/image-name"
 docker image tag "$(docker inspect --format '{{.Image}}' "$CID")" "helper-rollback:${BACKUP##*/}"
-git fetch origin tag v0.4.0 &&
-  git switch --detach v0.4.0 &&
+git fetch origin main tag v0.5.0 &&
+  git merge --ff-only v0.5.0 &&
+  test "$(git rev-parse HEAD)" = "$(git rev-parse v0.5.0^{commit})" &&
   docker compose build helper
 ```
 
-Save the printed backup path. The old container keeps running during the build. If the build fails, leave it running and investigate before continuing.
+Save the printed backup path. If your checkout has diverged or already contains a newer commit, stop and check the history before proceeding. The old container keeps running during the build. If the build fails, leave it running and investigate before continuing.
 
 ## 3. Verify the settings
 
-### From 0.3.0 (commit `ecba9ca`)
+### From 0.3.0 or 0.4.0
 
-Keep your existing configuration and schema version 5. Helper reads the new settings from defaults, with up to three simultaneous investigations and high effort for complex planning and review. Each request keeps its existing spending cap across all investigations.
+Keep your existing configuration. Version 0.5.0 defaults to a 30-minute [prompt cache lifetime](setup.md#prompt-caching). The first start adds a table for cache statistics and a cleanup trigger to the existing version 5 database. Previous usage stays in the budget ledger. Cache statistics begin with this upgrade.
+
+Helper keeps the same request cap across all investigations. When upgrading from 0.3.0, the defaults also enable up to three simultaneous investigations and high effort for complex planning and review.
 
 ```bash
 cp -p "$BACKUP/config.toml" "$BACKUP/next.toml" &&
@@ -83,7 +86,7 @@ docker compose ps
 docker compose logs --tail=50 helper
 ```
 
-Check for one running container and the startup message. In the owner DM, send `/status` and `/reminders`. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Check the parallel investigation setting in `/status`. Try a short reminder such as “Remind me in five minutes to check the upgrade”. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
+Check for one running container and the startup message. In the owner DM, send `/status` and `/reminders`. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Check the parallel investigation setting and the prompt cache section in `/status`. Zero cache counters are expected before the first model call. Try a short reminder such as “Remind me in five minutes to check the upgrade”. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
 
 ## Roll back if needed
 

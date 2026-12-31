@@ -96,6 +96,15 @@ impl Store {
             migration.pragma_update(None, "user_version", 5)?;
             migration.commit()?;
         }
+        // Optional usage counters also work with existing v5 files. An earlier
+        // binary can ignore them. A trigger follows its normal usage purge.
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS prompt_usage(
+            usage_id INTEGER PRIMARY KEY, input_tokens INTEGER NOT NULL, reads INTEGER NOT NULL,
+            writes INTEGER NOT NULL, saved_nanos INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS purge_prompt_usage AFTER DELETE ON usage
+            BEGIN DELETE FROM prompt_usage WHERE usage_id=OLD.id; END;",
+        )?;
         let recovery = db.transaction()?;
         recovery.execute_batch(
             "UPDATE jobs SET status='failed',event='null' WHERE status='running';
@@ -274,11 +283,15 @@ impl Store {
         if job.chat != c.owner_chat_id {
             return Ok(context);
         }
-        context.limit = crate::model::history_limit(
-            c,
-            job.event["message"]["photo"].is_array()
-                || job.event["message"]["reply_to_message"]["photo"].is_array(),
-        );
+        let available = crate::model::private_budget_remaining(self, c)?;
+        let photo_limit = crate::model::history_limit_with_budget(c, true, available);
+        context.limit = if job.event["message"]["photo"].is_array()
+            || job.event["message"]["reply_to_message"]["photo"].is_array()
+        {
+            photo_limit
+        } else {
+            crate::model::history_limit_with_budget(c, false, available)
+        };
         let db = self.conn()?;
         // Walk one timeline so a photo or forward cannot outlive the text window.
         // Explicit forwards paired with this request take priority over history.
@@ -307,7 +320,7 @@ impl Store {
             };
             let tokens = tiktoken_rs::o200k_base_singleton().count_ordinary(&entry.to_string()) + 1;
             let limit = if file.is_some() {
-                crate::model::history_limit(c, true)
+                photo_limit
             } else {
                 context.limit
             };

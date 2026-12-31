@@ -13,6 +13,8 @@ private_request_cents = 1000
 # Private topic token ceiling. Input, request and cost limits still apply.
 # Set to zero to disable memory.
 private_history_tokens = 1050000
+# Reusable prompts only. Choose "30m" or "12h" (higher write cost).
+prompt_cache_ttl = "30m"
 reasoning_effort = "medium"
 routine_effort = "low"
 complex_research_effort = "high"

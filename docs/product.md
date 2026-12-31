@@ -18,6 +18,7 @@
 | Spending | Confirmed US$100 monthly total with US$50 allocated to Helper and a US$10 cap per request. All three limits are configurable. |
 | Renewal date | Operator setting, defaults to the first day of each month at midnight UTC. Explicit fixed grants remain supported. |
 | Model selection | Use the strongest available model for research and answers with at least medium reasoning. Use high effort for complex research planning and review by default. Use Luna at low effort for routing, reminders and notes. Image generation and editing use Sunburst at high quality. |
+| Prompt caching | Keep chronological topic histories and independent research journals eligible for reuse. Default to 30 minutes with an optional 12-hour lifetime. Report reused tokens and net savings after write costs in `/status`. |
 | Research limits | The owner requested cost-based research with progress updates. Apply the configured spending caps across the whole request. Do not impose a job deadline, turn count or source count. |
 | Image follow-ups | Keep the relevant subject and corrections when the owner discards an edit and asks for a fresh image in the same topic. |
 | Private conversation | Confirmed token-based history at the advertised model window, subject to input, retention and spending limits. Include transcripts, photo context, generated image briefs and confirmed replies. Split long replies and preview validated citations. |
