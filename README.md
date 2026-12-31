@@ -55,8 +55,6 @@ Helper allowance within a US$100 monthly total.
 
 ## Get started
 
-An optional [friendly assistant avatar](assets/helper-avatar.png) is available for your bot profile.
-
 Clone the repository on an always-on Linux host with Docker Compose. Follow the
 setup guide to register the bot with BotFather, create an OpenAI API project key,
 and supply both credentials. Keep the credentials outside the Git checkout.
@@ -70,6 +68,16 @@ Send `/help` in the bot DM to verify that it responds. The bot uses Telegram lon
 and needs no inbound ports.
 
 [Setup guide](docs/setup.md) · [Project documentation](docs/README.md)
+
+## Bot avatars
+
+Choose a profile picture for your bot. Open a full-size PNG below, save it,
+then use `/setuserpic` in BotFather to upload it.
+
+| A · Twin antennas | B · Coral helmet | C · Friendly wave |
+| :---: | :---: | :---: |
+| <img src="assets/helper-avatar.png" width="144" alt="Smiling robot with twin antennas and coral shoulders"> | <img src="assets/helper-avatar-coral.png" width="144" alt="Smiling robot in a coral helmet with a gold antenna"> | <img src="assets/helper-avatar-wave.png" width="144" alt="Robot waving beneath a gold star"> |
+| [Full-size PNG](https://raw.githubusercontent.com/KertarTheDev/TelegramHelper/main/assets/helper-avatar.png) | [Full-size PNG](https://raw.githubusercontent.com/KertarTheDev/TelegramHelper/main/assets/helper-avatar-coral.png) | [Full-size PNG](https://raw.githubusercontent.com/KertarTheDev/TelegramHelper/main/assets/helper-avatar-wave.png) |
 
 ## Languages
 
