@@ -6,6 +6,11 @@ fn tap(update: i64, name: &str) -> Value {
         "chat":{"id":101,"type":"private"}},"data":format!("menu:{name}")}})
 }
 
+fn message(id: i64, text: &str) -> Value {
+    json!({"update_id":id,"message":{"message_thread_id":7,"message_id":id+100,
+        "chat":{"id":101,"type":"private"},"from":{"id":101},"text":text}})
+}
+
 async fn control(f: &Fixture, update: Value) -> Result<Value> {
     f.db.ingest(&f.config, &[update.clone(), update])?;
     let mut job = f.db.job(JobLane::Control)?.unwrap();
@@ -27,7 +32,11 @@ async fn reusable_menu_routes_icons_to_current_topic_without_paid_calls() -> Res
         "chat":{"id":101,"type":"private"},"from":{"id":101},"text":"/menu"}}),
     )
     .await?;
-    let rows = home["reply_markup"]["inline_keyboard"].as_array().unwrap();
+    let markup = &home["reply_markup"];
+    assert_eq!(markup["is_persistent"], true);
+    assert_eq!(markup["resize_keyboard"], true);
+    assert_eq!(markup["one_time_keyboard"], false);
+    let rows = markup["keyboard"].as_array().unwrap();
     assert_eq!(rows.len(), 5);
     let mut names = std::collections::HashSet::new();
     for row in rows {
@@ -36,14 +45,17 @@ async fn reusable_menu_routes_icons_to_current_topic_without_paid_calls() -> Res
         for button in buttons {
             let label = button["text"].as_str().unwrap();
             assert!(!label.starts_with(|c: char| c.is_ascii()) && label.contains(' '));
-            let data = button["callback_data"].as_str().unwrap();
-            assert!(data.len() <= 64);
-            let name = data.strip_prefix("menu:").unwrap();
+            assert!(button["callback_data"].is_null());
+            let (name, _) = menu::command(&json!({"text":label})).unwrap();
             assert!(names.insert(name));
             if name == "new" {
                 continue;
             }
-            let response = control(&f, tap(10 + names.len() as i64, name)).await?;
+            let response = control(&f, message(10 + names.len() as i64, label)).await?;
+            assert_eq!(
+                response,
+                control(&f, tap(40 + names.len() as i64, name)).await?
+            );
             assert_eq!(response["message_thread_id"], 7);
             match name {
                 "status" => assert!(response["text"].as_str().unwrap().contains("1 messages")),
@@ -136,7 +148,7 @@ async fn new_topic_button_starts_while_acknowledgement_is_pending_and_skips_copy
 #[tokio::test]
 async fn delayed_prompt_only_selects_mode_for_explicit_same_topic_reply() -> Result<()> {
     let mut f = Fixture::new()?;
-    control(&f, tap(1, "note")).await?;
+    control(&f, message(1, "📝 Make a note")).await?;
     f.db.conn()?.execute(
         "UPDATE outbound SET status='sent',sent_id=12,due=?1",
         [now() - 8 * 86400],
@@ -177,7 +189,7 @@ async fn delayed_prompt_only_selects_mode_for_explicit_same_topic_reply() -> Res
 #[tokio::test]
 async fn transcription_shortcut_keeps_spoken_commands_as_quoted_material() -> Result<()> {
     let mut f = Fixture::new()?;
-    control(&f, tap(1, "transcribe")).await?;
+    control(&f, message(1, "🎙️ Transcribe")).await?;
     f.db.conn()?
         .execute("UPDATE outbound SET status='sent',sent_id=12", [])?;
     let raw = |v: Value| v.to_string().into_bytes();
@@ -207,7 +219,7 @@ async fn transcription_shortcut_keeps_spoken_commands_as_quoted_material() -> Re
 #[tokio::test]
 async fn analyze_shortcut_handles_photo_without_caption() -> Result<()> {
     let mut f = Fixture::new()?;
-    control(&f, tap(1, "photo")).await?;
+    control(&f, message(1, "📷 Analyze photo")).await?;
     f.db.conn()?
         .execute("UPDATE outbound SET status='sent',sent_id=12", [])?;
     let raw = |v: Value| v.to_string().into_bytes();
@@ -344,11 +356,11 @@ async fn menu_preempts_queued_pages_and_obeys_telegram_backoff() -> Result<()> {
     let exercise = async {
         let (first, text) = received.recv().await.unwrap();
         assert!(text.starts_with("First page"));
-        f.db.ingest(&f.config, &[tap(1, "note")])?;
+        f.db.ingest(&f.config, &[message(1, "📝 Make a note")])?;
         let (button, text) = received.recv().await.unwrap();
         assert!(text.starts_with(Prompt::Note.question()));
         assert!(button - first < Duration::from_millis(900));
-        f.db.ingest(&f.config, &[tap(2, "reminders")])?;
+        f.db.ingest(&f.config, &[message(2, "📋 Reminders")])?;
         let (retry, again) = received.recv().await.unwrap();
         assert_eq!(again, text);
         assert!(retry - button >= Duration::from_secs(1));
@@ -371,5 +383,104 @@ async fn menu_preempts_queued_pages_and_obeys_telegram_backoff() -> Result<()> {
     })
     .await??;
     server.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn keyboard_only_reserves_exact_direct_owner_text() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut forwarded = message(1, "💬 New topic");
+    forwarded["message"]["forward_origin"] = json!({"type":"user"});
+    let mut photo = message(2, "📊 Status");
+    photo["message"].as_object_mut().unwrap().remove("text");
+    photo["message"]["caption"] = json!("📊 Status");
+    photo["message"]["photo"] = json!([{"file_id":"photo"}]);
+    let mut wrong = message(5, "💬 New topic");
+    wrong["message"]["from"]["id"] = json!(102);
+    let mut other_chat = message(6, "📊 Status");
+    other_chat["message"]["chat"]["id"] = json!(202);
+    let mut bot = message(7, "📊 Status");
+    bot["message"]["via_bot"] = json!({"id":42});
+    f.db.ingest(
+        &f.config,
+        &[
+            forwarded,
+            photo,
+            message(3, "📊 Status update"),
+            message(4, "Research"),
+            wrong,
+            other_chat,
+            bot,
+        ],
+    )?;
+    assert!(f.db.job(JobLane::Control)?.is_none());
+    for id in 1..=4 {
+        let j = f.db.job(JobLane::Request)?.unwrap();
+        assert_eq!(j.event["update_id"], id);
+        assert!(menu::command(&j.event["message"]).is_none());
+    }
+    assert!(f.db.job(JobLane::Request)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_topic_label_opens_topic_without_copying_button_text() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let (base, server) = mock_http(
+        [
+            (
+                200,
+                json!({"ok":true,"result":{"has_topics_enabled":true,"username":"test_helper"}}),
+            ),
+            (200, json!({"ok":true,"result":{"message_thread_id":17}})),
+        ],
+        |i, req, _| assert!(req.contains(["/getMe ", "/createForumTopic "][i])),
+    )?;
+    f.api.use_mock_telegram(base);
+    let notice = control(&f, message(1, "💬 New topic")).await?;
+    server.join().unwrap();
+    assert_eq!(
+        notice["reply_markup"]["inline_keyboard"][0][0]["url"],
+        "https://t.me/test_helper/17"
+    );
+    assert_eq!(
+        f.db.next_outbound()?.unwrap().body,
+        menu::home(&f.config, 17)
+    );
+    assert!(f.db.next_outbound()?.is_none());
+    assert!(f.db.job(JobLane::Request)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn keyboard_upgrade_only_once_in_existing_owner_dm() -> Result<()> {
+    for existing in [false, true] {
+        let f = Fixture::new()?;
+        let conn = f.db.conn()?;
+        let panel = || {
+            conn.execute("INSERT INTO outbound(key,priority,method,body,due,status,sent_id) VALUES ('private-budget:101',3,'sendMessage','{}',0,'sent',42)",[])
+        };
+        if existing {
+            panel()?;
+        }
+        menu::install_on_upgrade(&f.db, &f.config)?;
+        if existing {
+            let item = f.db.next_outbound()?.unwrap();
+            assert_eq!(item.body["chat_id"], 101);
+            assert!(item.body["message_thread_id"].is_null());
+            assert_eq!(item.body["reply_markup"]["is_persistent"], true);
+            assert_eq!(item.body["disable_notification"], true);
+            conn.execute(
+                "UPDATE outbound SET status='sent',due=0 WHERE id=?1",
+                [item.id],
+            )?;
+            f.db.purge()?;
+        } else {
+            panel()?;
+        }
+        let restarted = Store::new(f.dir.join("test.sqlite"))?;
+        menu::install_on_upgrade(&restarted, &f.config)?;
+        assert!(restarted.next_outbound()?.is_none());
+    }
     Ok(())
 }

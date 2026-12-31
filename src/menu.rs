@@ -1,7 +1,13 @@
-use super::*;
+use crate::{
+    Config, Result,
+    model::Model,
+    store::{Job, Store, dm_payload, private_topic, send},
+};
+use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Prompt {
+pub(crate) enum Prompt {
     Research,
     Analyze,
     Draw,
@@ -12,7 +18,7 @@ pub(super) enum Prompt {
 }
 
 impl Prompt {
-    pub(super) fn question(self) -> &'static str {
+    pub(crate) fn question(self) -> &'static str {
         match self {
             Self::Research => {
                 "What should I research? Include any dates, location or budget that matter."
@@ -32,14 +38,16 @@ impl Prompt {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Action {
+pub(crate) enum Action {
     Ask(Prompt),
-    Control(OwnerCommand),
+    Help,
+    New,
+    Reminders,
+    Status,
 }
 
 // Keep the wire names stable so previously delivered keyboards still work.
-use Action::{Ask, Control};
-use OwnerCommand::{Help, New, Reminders, Status};
+use Action::*;
 use Prompt::*;
 const SHORTCUTS: &[(&str, &str, Action)] = &[
     ("research", "🔎 Research", Ask(Research)),
@@ -49,53 +57,84 @@ const SHORTCUTS: &[(&str, &str, Action)] = &[
     ("note", "📝 Make a note", Ask(Note)),
     ("transcribe", "🎙️ Transcribe", Ask(Transcribe)),
     ("remind", "⏰ Set reminder", Ask(Remind)),
-    ("reminders", "📋 Reminders", Control(Reminders)),
-    ("status", "📊 Status", Control(Status)),
-    ("new", "💬 New topic", Control(New)),
+    ("reminders", "📋 Reminders", Reminders),
+    ("status", "📊 Status", Status),
+    ("new", "💬 New topic", New),
 ];
 
-pub(super) fn action(name: &str) -> Option<Action> {
+pub(crate) fn action(name: &str) -> Option<(&'static str, Action)> {
     if name == "help" {
-        return Some(Control(Help));
+        return Some(("help", Help));
     }
     SHORTCUTS
         .iter()
         .find(|entry| entry.0 == name)
-        .map(|entry| entry.2)
+        .map(|&(name, _, action)| (name, action))
 }
 
-pub(super) fn home(c: &Config, topic: i64) -> Value {
-    let mut body = dm_payload(
+// Telegram submits a text button as a normal message. Only reserve exact
+// labels in direct text, never captions, forwarded material or transcripts.
+pub(crate) fn command(msg: &Value) -> Option<(&'static str, Action)> {
+    if !msg["forward_origin"].is_null() || !msg["via_bot"].is_null() {
+        return None;
+    }
+    let text = msg["text"].as_str()?;
+    match text {
+        "/start" | "/help" | "/menu" => action("help"),
+        "/new" | "/status" | "/reminders" => action(&text[1..]),
+        _ => SHORTCUTS
+            .iter()
+            .find(|(_, label, _)| *label == text)
+            .map(|&(name, _, action)| (name, action)),
+    }
+}
+
+pub(crate) fn home(c: &Config, topic: i64) -> Value {
+    with_menu(dm_payload(
         c,
         topic,
-        "Send me a question, photo, or voice message. Or choose a shortcut below.\n\nReply to a prompt to use that shortcut. Send /menu to see these options again.",
-    );
+        "Send me a question, photo, or voice message. Or choose a shortcut by the message box.\n\nReply to a prompt to use that shortcut. Send /menu to restore the keyboard.",
+    ))
+}
+
+pub(crate) fn with_menu(mut body: Value) -> Value {
     let rows = SHORTCUTS
         .chunks(2)
         .map(|row| {
             row.iter()
-                .map(
-                    |(name, label, _)| json!({"text":label,"callback_data":format!("menu:{name}")}),
-                )
+                .map(|(_, label, _)| json!({"text":label}))
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    body["reply_markup"] = json!({"inline_keyboard":rows});
+    body["reply_markup"] = json!({"keyboard":rows,"is_persistent":true,
+        "resize_keyboard":true,"one_time_keyboard":false});
     body
 }
 
-pub(super) fn menu_row() -> Vec<Value> {
-    vec![json!({"text":"🧭 Menu","callback_data":"menu:help"})]
-}
-
-pub(super) fn with_menu(mut body: Value) -> Value {
-    body["reply_markup"] = json!({"inline_keyboard":[menu_row()]});
-    body
+// A reply keyboard needs a new message. A confirmed budget panel identifies
+// an existing DM. Remember the migration even after outbox retention expires.
+pub(crate) fn install_on_upgrade(db: &Store, c: &Config) -> Result<()> {
+    let mut conn = db.conn()?;
+    let tx = conn.transaction()?;
+    let key = format!("keyboard-v1:{}:{}", c.owner_user_id, c.owner_chat_id);
+    if tx.execute("INSERT OR IGNORE INTO settings VALUES (?1,1)", [&key])? == 1
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbound WHERE key=?1 AND status='sent' AND sent_id>0)",
+            [format!("private-budget:{}", c.owner_chat_id)],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        let mut body = home(c, 0);
+        body["disable_notification"] = json!(true);
+        send(&tx, &key, 3, &body)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 // A prompt affects only a direct reply to that delivered bot message.
 // The normal outbox purge bounds retention without a separate session timer.
-pub(super) fn replied_prompt(m: &Model<'_>, job: &Job) -> Result<Option<Prompt>> {
+pub(crate) fn replied_prompt(m: &Model<'_>, job: &Job) -> Result<Option<Prompt>> {
     let msg = &job.event["message"];
     let reply = &msg["reply_to_message"];
     let Some(id) = reply["message_id"].as_i64() else {
@@ -118,7 +157,7 @@ pub(super) fn replied_prompt(m: &Model<'_>, job: &Job) -> Result<Option<Prompt>>
             .and_then(|k| k.split(':').nth(1))
             .and_then(action)
         {
-            Some(Ask(prompt)) => Some(prompt),
+            Some((_, Ask(prompt))) => Some(prompt),
             _ => None,
         },
     )

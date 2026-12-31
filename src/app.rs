@@ -1,22 +1,21 @@
-mod menu;
 use crate::{
     Config, Result,
     api::{Api, Failure, PHOTO_INPUT_LIMIT, is_jpeg},
     formatting::{self, STYLE},
+    menu::{self, Action, Prompt},
     model::{
         AllocationUnavailable, CreditEstimate, Mode, Model, ResponseIssue, Task, output,
         private_budget_remaining, schema, search_text,
     },
     nonce, now, research,
     store::{
-        INTERACTIVE_PRIORITY, Job, JobLane, OwnerCommand, Store, dm, dm_payload, private_topic,
-        queue_delivery, remember, remember_delivery, send, send_conversation,
-        verified_owner_callback, verified_owner_message,
+        INTERACTIVE_PRIORITY, Job, JobLane, Store, dm, dm_payload, private_topic, queue_delivery,
+        remember, remember_delivery, send, send_conversation, verified_owner_callback,
+        verified_owner_message,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use menu::Prompt;
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,6 +69,7 @@ pub async fn discover(api: &Api, kind: Option<&str>) -> Result<()> {
 
 pub async fn run(api: Api, cfg: Config, db: Store) -> Result<()> {
     db.purge()?;
+    menu::install_on_upgrade(&db, &cfg)?;
     let model = Model::new(&api, &cfg, &db);
     eprintln!("Helper started");
     #[cfg(unix)]
@@ -382,26 +382,35 @@ async fn owner_control(m: &Model<'_>, j: &mut Job) -> Result<()> {
     if !j.event["callback_query"].is_null() {
         return callback(m, j).await;
     }
-    if !verified_owner_message(&j.event["message"], m.cfg)
-        || j.event["message"]["forward_origin"].is_object()
-    {
+    let msg = &j.event["message"];
+    if !verified_owner_message(msg, m.cfg) {
         return Ok(());
     }
-    let text = j.event["message"]["text"].as_str().unwrap_or("");
-    let key = format!("dm-{}-{}", j.chat, j.message);
-    let command = OwnerCommand::parse(text).ok_or("unrecognized owner control")?;
-    run_control(m, j, &key, command).await
+    let Some((name, action)) = menu::command(msg) else {
+        return Ok(());
+    };
+    run_control(m, j, name, action).await
 }
 
-async fn run_control(m: &Model<'_>, j: &mut Job, key: &str, command: OwnerCommand) -> Result<()> {
-    match command {
-        OwnerCommand::Help => send(
+async fn run_control(m: &Model<'_>, j: &mut Job, name: &str, action: Action) -> Result<()> {
+    let key = &if j.event["callback_query"].is_object() || matches!(action, Action::Ask(_)) {
+        format!("menu-prompt:{name}:{}", j.id)
+    } else {
+        format!("dm-{}-{}", j.chat, j.message)
+    };
+    match action {
+        Action::Ask(prompt) => {
+            let mut body = dm_payload(m.cfg, j.owner_topic(), prompt.question());
+            body["reply_markup"] = json!({"force_reply":true});
+            send(&m.db.conn()?, key, INTERACTIVE_PRIORITY, &body)
+        }
+        Action::Help => send(
             &m.db.conn()?,
             key,
             INTERACTIVE_PRIORITY,
             &menu::home(m.cfg, j.owner_topic()),
         ),
-        OwnerCommand::New => {
+        Action::New => {
             // An old menu can start a new topic after more forwards have arrived.
             m.db.conn()?.execute(
                 "INSERT INTO settings VALUES(?1,coalesce((
@@ -419,8 +428,8 @@ async fn run_control(m: &Model<'_>, j: &mut Job, key: &str, command: OwnerComman
             }
             Ok(())
         }
-        OwnerCommand::Status => status(m, j, key),
-        OwnerCommand::Reminders => reminders(m, j, key),
+        Action::Status => status(m, j, key),
+        Action::Reminders => reminders(m, j, key),
     }
 }
 
@@ -449,10 +458,9 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
     j.created_topic = Some(topic);
     let mut db = m.db.conn()?;
     let tx = db.transaction()?;
-    if j.event["message"].is_object()
-        && j.event["message"]["text"] != "/new"
-        && !forwarded_audio(&j.event["message"])
-    {
+    let manual = j.event["callback_query"].is_object()
+        || matches!(menu::command(&j.event["message"]), Some((_, Action::New)));
+    if !manual && j.event["message"].is_object() && !forwarded_audio(&j.event["message"]) {
         copy_into_topic(&tx, j, key, topic)?;
     }
     let mut notice = dm_with_entities(m, 0, &format!("Continue in {name}."), vec![]);
@@ -463,12 +471,7 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
         notice["reply_markup"] = json!({"inline_keyboard":[[{"text":"💬 Open topic","url":format!("https://t.me/{username}/{topic}")}]]});
     }
     // Automatic topic setup must remain behind its copied starter.
-    let priority = if j.event["callback_query"].is_object() || j.event["message"]["text"] == "/new"
-    {
-        INTERACTIVE_PRIORITY
-    } else {
-        2
-    };
+    let priority = if manual { INTERACTIVE_PRIORITY } else { 2 };
     send(&tx, &format!("{key}-topic"), priority, &notice)?;
     send(
         &tx,
@@ -857,7 +860,7 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
         return Ok(());
     }
     // Honor commands from older builds that already queued them on this lane.
-    if !reference && OwnerCommand::parse(text).is_some() {
+    if menu::command(msg).is_some() {
         return owner_control(m, j).await;
     }
     let instruction = msg["caption"].as_str().unwrap_or(text);
@@ -1526,7 +1529,7 @@ When the task and timing are clear, return clarification null. If the task, timi
             return Ok(());
         }
         let mut body = dm_payload(c, j.owner_topic(), &receipt);
-        body["reply_markup"] = json!({"inline_keyboard":[[{"text":"❌ Cancel","callback_data":format!("cancel:{token}")}],menu::menu_row()]});
+        body["reply_markup"] = json!({"inline_keyboard":[[{"text":"❌ Cancel","callback_data":format!("cancel:{token}")}]]});
         attach_credit_estimate(m, &mut body);
         send_conversation(&tx, &format!("{key}-reminder"), &body, c.memory_enabled())?;
         tx.commit()?;
@@ -1567,22 +1570,14 @@ async fn callback(m: &Model<'_>, job: &mut Job) -> Result<()> {
     let data = cb["data"].as_str().unwrap_or("");
     let mut result = "This action is unavailable.";
     if let Some(name) = data.strip_prefix("menu:")
-        && let Some(action) = menu::action(name)
+        && let Some((name, action)) = menu::action(name)
     {
-        let key = format!("menu-prompt:{name}:{}", job.id);
         if let Some(id) = cb["id"].as_str() {
             m.api
                 .acknowledge_callback(json!({"callback_query_id":id}))
                 .await;
         }
-        return match action {
-            menu::Action::Control(command) => run_control(m, job, &key, command).await,
-            menu::Action::Ask(prompt) => {
-                let mut body = dm_payload(m.cfg, job.owner_topic(), prompt.question());
-                body["reply_markup"] = json!({"force_reply":true});
-                send(&m.db.conn()?, &key, INTERACTIVE_PRIORITY, &body)
-            }
-        };
+        return run_control(m, job, name, action).await;
     }
     if let Some((action, token)) = data.split_once(':')
         && token.len() == 22
@@ -1704,8 +1699,11 @@ fn reminders(m: &Model<'_>, j: &Job, key: &str) -> Result<()> {
         text.push_str("\nNone");
     }
     let mut body = dm_payload(m.cfg, j.owner_topic(), &text);
-    keyboard.push(menu::menu_row());
-    body["reply_markup"] = json!({"inline_keyboard":keyboard});
+    if keyboard.is_empty() {
+        body = menu::with_menu(body);
+    } else {
+        body["reply_markup"] = json!({"inline_keyboard":keyboard});
+    }
     send(&db, key, INTERACTIVE_PRIORITY, &body)
 }
 fn queue_reminders(db: &Store, c: &Config) -> Result<()> {
@@ -2181,10 +2179,7 @@ mod tests {
             assert!(next.body["reply_markup"].is_null());
             next = following;
         }
-        assert_eq!(
-            next.body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
-            "menu:help"
-        );
+        assert_eq!(next.body["reply_markup"]["is_persistent"], true);
         Ok(())
     }
 
@@ -2583,7 +2578,7 @@ mod tests {
                 }
                 _ => {
                     assert!(request.starts_with("POST /botdummy/sendPhoto "));
-                    assert!(body.contains("menu:help"));
+                    assert!(body.contains(r#""is_persistent":true"#));
                     assert!(body.contains("name=\"photo\"; filename=\"helper.jpg\""));
                     assert!(body.contains("name=\"chat_id\"\r\n\r\n101"));
                     assert!(body.contains("name=\"message_thread_id\"\r\n\r\n7"));
@@ -3393,8 +3388,8 @@ mod tests {
         let menu = f.db.next_outbound()?.unwrap().body;
         assert_eq!(menu["message_thread_id"], 12);
         assert_eq!(
-            menu["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
-            "menu:research"
+            menu["reply_markup"]["keyboard"][0][0]["text"],
+            "🔎 Research"
         );
         let answer = f.db.next_outbound()?.unwrap().body;
         assert_eq!(answer["message_thread_id"], 12);

@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod formatting;
+mod menu;
 mod model;
 mod research;
 mod store;

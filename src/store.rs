@@ -29,24 +29,6 @@ pub enum JobLane {
     Research = 3,
 }
 
-#[derive(Clone, Copy)]
-pub enum OwnerCommand {
-    Help,
-    New,
-    Status,
-    Reminders,
-}
-impl OwnerCommand {
-    pub fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "/start" | "/help" | "/menu" => Self::Help,
-            "/new" => Self::New,
-            "/status" => Self::Status,
-            "/reminders" => Self::Reminders,
-            _ => return None,
-        })
-    }
-}
 #[derive(Default)]
 pub struct TopicContext {
     pub history: Vec<Value>,
@@ -236,9 +218,7 @@ impl Store {
                 continue;
             }
             if verified_owner_message(msg, cfg) {
-                let lane = if !msg["forward_origin"].is_object()
-                    && msg["text"].as_str().and_then(OwnerCommand::parse).is_some()
-                {
+                let lane = if crate::menu::command(msg).is_some() {
                     controls = true;
                     JobLane::Control
                 } else {

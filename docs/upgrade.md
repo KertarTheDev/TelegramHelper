@@ -29,9 +29,9 @@ git rev-parse HEAD > "$BACKUP/commit"
 cp -p "$HELPER_HOME/config.toml" "$BACKUP/config.toml"
 docker inspect --format '{{.Config.Image}}' "$CID" > "$BACKUP/image-name"
 docker image tag "$(docker inspect --format '{{.Image}}' "$CID")" "helper-rollback:${BACKUP##*/}"
-git fetch origin main tag v0.6.1 &&
-  git merge --ff-only v0.6.1 &&
-  test "$(git rev-parse HEAD)" = "$(git rev-parse v0.6.1^{commit})" &&
+git fetch origin main tag v0.7.0 &&
+  git merge --ff-only v0.7.0 &&
+  test "$(git rev-parse HEAD)" = "$(git rev-parse v0.7.0^{commit})" &&
   docker compose build helper
 ```
 
@@ -39,9 +39,9 @@ Save the printed backup path. If your checkout has diverged or already contains 
 
 ## 3. Verify the settings
 
-### From 0.3.0, 0.4.0, 0.5.0 or 0.6.0
+### From 0.3.0, 0.4.0, 0.5.0, 0.6.0 or 0.6.1
 
-Keep your existing configuration. Upgrading from 0.5.0 or 0.6.0 preserves the database schema, cache statistics, usage and reminders. Faster menu replies need no extra settings.
+Keep your existing configuration. Upgrading from 0.5.0, 0.6.0 or 0.6.1 preserves the database schema, cache statistics, usage and reminders. The persistent keyboard needs no extra settings.
 
 When upgrading from 0.3.0 or 0.4.0, the first start adds a table for cache statistics and a cleanup trigger to the existing version 5 database. Previous usage stays in the budget ledger. Cache statistics begin with this upgrade. The default [prompt cache lifetime](setup.md#prompt-caching) is 30 minutes.
 
@@ -88,30 +88,32 @@ docker compose ps
 docker compose logs --tail=50 helper
 ```
 
-Check for one running container and the startup message. In the owner DM, send `/menu`. Check that the ten shortcuts appear. Tap **📊 Status**, then **🧭 Menu** and **📋 Reminders**. You can also use `/status` and `/reminders` directly. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Check the parallel investigation setting and the prompt cache section in `/status`. Zero cache counters are expected before the first model call. Try a short reminder such as “Remind me in five minutes to check the upgrade”. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
+Check for one running container and the startup message. If the owner DM already has a delivered budget panel, expect one silent message with the new keyboard. Hide the typing keyboard or tap Telegram’s keyboard icon to see all ten shortcuts. A normal answer also refreshes the keyboard. Use `/menu` if needed. Tap **📊 Status**, then **📋 Reminders**. You can also use `/status` and `/reminders` directly. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Check the parallel investigation setting and the prompt cache section in `/status`. Zero cache counters are expected before the first model call. Try a short reminder such as “Remind me in five minutes to check the upgrade”. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
 
 ## Check button responsiveness
 
-Send `/menu`, then tap **📋 Reminders** and **🧭 Menu** in quick succession.
+Reopen the keyboard without sending a command, then tap **📋 Reminders** and **📊 Status** in quick succession.
 Both should respond promptly, even while a longer answer is queued.
 Telegram network latency and rate limits still apply. Opening these two
 views uses no OpenAI credits.
 
 ## Roll back if needed
 
-### Returning from 0.6.1 to 0.6.0
+### Returning from 0.7.0 to 0.6.1
 
 Wait for active replies to finish. Use the backup path from step 2. Both
 versions use the same configuration and database schema, so keep the
 current data directory and switch only the code and image.
 
 ```bash
-test "$(cat "$BACKUP/commit")" = "$(git rev-parse v0.6.0^{commit})" &&
+test "$(cat "$BACKUP/commit")" = "$(git rev-parse v0.6.1^{commit})" &&
   git switch --detach "$(cat "$BACKUP/commit")" &&
   docker image tag "helper-rollback:${BACKUP##*/}" "$(cat "$BACKUP/image-name")" &&
   docker compose up -d --no-build --force-recreate helper &&
   docker compose logs --tail=10 helper
 ```
+
+Telegram may still show the newer reply keyboard. Hide it and send `/menu` to use the older inline shortcuts. Version 0.6.1 treats the newer button labels as ordinary requests.
 
 After this rollback, stop here. Keep the backup for recovery.
 

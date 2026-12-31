@@ -17,7 +17,8 @@ after Telegram confirms delivery of the transcript.
 
 ## Telegram shortcuts
 
-Type or speak naturally, or open `/menu` for a quick overview.
+Type or speak naturally, or use the ten shortcuts beside Telegram’s message box.
+Helper requests a persistent keyboard so you can reopen it locally without sending a command.
 
 | | |
 | --- | --- |
@@ -27,8 +28,9 @@ Type or speak naturally, or open `/menu` for a quick overview.
 | ⏰ Set reminder | 📋 Reminders |
 | 📊 Status | 💬 New topic |
 
-Tap **🧭 Menu** under an answer to reopen the shortcuts. Reply to a prompt
-to use that shortcut, or dismiss the reply and continue the conversation.
+A tap sends the button label to Helper. Reply to a prompt to use that shortcut,
+or dismiss the reply and continue the conversation. If Telegram hides the
+shortcuts, tap the keyboard icon or send `/menu` to restore them.
 Choose **🎙️ Transcribe** to get just the text of a voice message.
 
 ## Private conversations
@@ -64,7 +66,7 @@ Long transcripts arrive as text files.
 ## Upgrading
 
 Follow the [Ubuntu upgrade and rollback guide](docs/upgrade.md). When upgrading
-from 0.3.0, 0.4.0, 0.5.0 or 0.6.0 to 0.6.1, keep the existing configuration and database. Earlier
+from 0.3.0, 0.4.0, 0.5.0, 0.6.0 or 0.6.1 to 0.7.0, keep the existing configuration and database. Earlier
 installations can use `migrate-config` to prepare a candidate configuration.
 Back up SQLite before switching. New installations default to a US$50
 Helper allowance within a US$100 monthly total.
