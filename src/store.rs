@@ -13,6 +13,7 @@ pub enum JobLane {
     Research = 3,
 }
 
+#[derive(Clone, Copy)]
 pub enum OwnerCommand {
     Help,
     New,
@@ -22,7 +23,7 @@ pub enum OwnerCommand {
 impl OwnerCommand {
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text {
-            "/start" | "/help" => Self::Help,
+            "/start" | "/help" | "/menu" => Self::Help,
             "/new" => Self::New,
             "/status" => Self::Status,
             "/reminders" => Self::Reminders,
@@ -48,8 +49,13 @@ pub struct Job {
 }
 impl Job {
     pub fn owner_topic(&self) -> i64 {
-        self.created_topic
-            .unwrap_or_else(|| private_topic(&self.event["message"]))
+        self.created_topic.unwrap_or_else(|| {
+            if self.event["callback_query"].is_object() {
+                private_topic(&self.event["callback_query"]["message"])
+            } else {
+                private_topic(&self.event["message"])
+            }
+        })
     }
 }
 pub fn private_topic(message: &Value) -> i64 {
@@ -181,10 +187,7 @@ impl Store {
             }
             if !event["callback_query"].is_null() {
                 let cb = &event["callback_query"];
-                if cb["from"]["id"] == cfg.owner_user_id
-                    && cb["message"]["chat"]["id"] == cfg.owner_chat_id
-                    && cb["message"]["chat"]["type"] == "private"
-                {
+                if verified_owner_callback(cb, cfg) {
                     tx.execute("INSERT INTO jobs(lane, event, chat, message, root, created) VALUES (?1,?2,?3,0,0,?4)",params![JobLane::Control as i64,event.to_string(),cfg.owner_chat_id,now()])?;
                 }
                 continue;
@@ -306,7 +309,12 @@ impl Store {
         let mut rows = stmt.query(params![
             job.chat,
             job.owner_topic(),
-            job.message,
+            // A control tapped on an older message still shows the current window.
+            if job.event["callback_query"].is_object() {
+                i64::MAX
+            } else {
+                job.message
+            },
             now() - 604800
         ])?;
         while let Some(row) = rows.next()? {
@@ -378,6 +386,12 @@ impl Store {
         )?;
         Ok(())
     }
+}
+pub fn verified_owner_callback(cb: &Value, c: &Config) -> bool {
+    cb["from"]["id"] == c.owner_user_id
+        && cb["from"]["is_bot"] != true
+        && cb["message"]["chat"]["id"] == c.owner_chat_id
+        && cb["message"]["chat"]["type"] == "private"
 }
 pub fn verified_owner_message(msg: &Value, c: &Config) -> bool {
     msg["chat"]["type"] == "private"

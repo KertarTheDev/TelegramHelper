@@ -129,6 +129,9 @@ impl Api {
         if let Some(topic) = payload["message_thread_id"].as_i64() {
             form = form.text("message_thread_id", topic.to_string());
         }
+        if let Some(markup) = payload.get("reply_markup") {
+            form = form.text("reply_markup", markup.to_string());
+        }
         let req = self
             .client
             .post(format!(

@@ -15,6 +15,22 @@ immediately and asks about missing details. “In five hours” counts from the
 Telegram message timestamp, even across clock changes. It deletes a voice message only
 after Telegram confirms delivery of the transcript.
 
+## Telegram shortcuts
+
+Type or speak naturally, or open `/menu` for a quick overview.
+
+| | |
+| --- | --- |
+| 🔎 Research | 📷 Analyze photo |
+| 🎨 Create image | 🖌️ Edit photo |
+| 📝 Make a note | 🎙️ Transcribe |
+| ⏰ Set reminder | 📋 Reminders |
+| 📊 Status | 💬 New topic |
+
+Tap **🧭 Menu** under an answer to reopen the shortcuts. Reply to a prompt
+to use that shortcut, or dismiss the reply and continue the conversation.
+Choose **🎙️ Transcribe** to get just the text of a voice message.
+
 ## Private conversations
 
 Continue in the same topic to keep the last seven days of conversation within
@@ -48,7 +64,7 @@ Long transcripts arrive as text files.
 ## Upgrading
 
 Follow the [Ubuntu upgrade and rollback guide](docs/upgrade.md). When upgrading
-from 0.3.0 or 0.4.0 to 0.5.0, keep the existing configuration and database. Earlier
+from 0.3.0, 0.4.0 or 0.5.0 to 0.6.0, keep the existing configuration and database. Earlier
 installations can use `migrate-config` to prepare a candidate configuration.
 Back up SQLite before switching. New installations default to a US$50
 Helper allowance within a US$100 monthly total.

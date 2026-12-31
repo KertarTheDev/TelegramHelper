@@ -1,3 +1,4 @@
+mod menu;
 use crate::{
     Config, Result,
     api::{Api, Failure, PHOTO_INPUT_LIMIT, is_jpeg},
@@ -9,11 +10,13 @@ use crate::{
     nonce, now, research,
     store::{
         Job, JobLane, OwnerCommand, Store, dm, dm_payload, private_topic, queue_delivery, remember,
-        remember_delivery, send, send_conversation, verified_owner_message,
+        remember_delivery, send, send_conversation, verified_owner_callback,
+        verified_owner_message,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use menu::Prompt;
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -257,7 +260,7 @@ fn render_dm(m: &Model<'_>, j: &Job, key: &str, text: &str, entities: Vec<Value>
         &m.db.conn()?,
         key,
         2,
-        &dm_with_entities(m, j.owner_topic(), text, entities),
+        &menu::with_menu(dm_with_entities(m, j.owner_topic(), text, entities)),
     )
 }
 fn conversation_reply(
@@ -282,6 +285,7 @@ fn queue_pages(m: &Model<'_>, j: &Job, key: &str, pages: Vec<(String, Vec<Value>
     let mut previous = None;
     let mut db = m.db.conn()?;
     let tx = db.transaction()?;
+    let last = pages.len() - 1;
     for (index, (text, entities)) in pages.into_iter().enumerate() {
         let mut body = dm_with_entities(m, j.owner_topic(), &text, entities);
         if let Some(url) = body["entities"]
@@ -298,6 +302,9 @@ fn queue_pages(m: &Model<'_>, j: &Job, key: &str, pages: Vec<(String, Vec<Value>
         };
         if let Some(prior) = previous {
             body["helper_previous"] = json!(prior);
+        }
+        if index == last {
+            body = menu::with_menu(body);
         }
         send_conversation(&tx, &part, &body, m.cfg.memory_enabled())?;
         previous = Some(part);
@@ -375,33 +382,34 @@ async fn owner_control(m: &Model<'_>, j: &mut Job) -> Result<()> {
     }
     let text = j.event["message"]["text"].as_str().unwrap_or("");
     let key = format!("dm-{}-{}", j.chat, j.message);
-    match OwnerCommand::parse(text).ok_or("unrecognized owner control")? {
-        OwnerCommand::Help => send(&m.db.conn()?, &key, 2, &topic_menu(m.cfg, j.owner_topic())),
+    let command = OwnerCommand::parse(text).ok_or("unrecognized owner control")?;
+    run_control(m, j, &key, command).await
+}
+
+async fn run_control(m: &Model<'_>, j: &mut Job, key: &str, command: OwnerCommand) -> Result<()> {
+    match command {
+        OwnerCommand::Help => send(&m.db.conn()?, key, 2, &menu::home(m.cfg, j.owner_topic())),
         OwnerCommand::New => {
-            m.db.conn()?.execute("INSERT INTO settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
-                params![format!("forward-new:{}",j.chat),j.message])?;
-            open_private_topic(m, j, &key, "Conversation").await?;
+            // An old menu can start a new topic after more forwards have arrived.
+            m.db.conn()?.execute(
+                "INSERT INTO settings VALUES(?1,coalesce((
+                    SELECT message FROM jobs WHERE chat=?2 AND id<=?3 AND message>0
+                    ORDER BY id DESC LIMIT 1),?4))
+                 ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
+                params![format!("forward-new:{}", j.chat), j.chat, j.id, j.message],
+            )?;
+            open_private_topic(m, j, key, "Conversation").await?;
             if j.created_topic.is_none() {
-                return send(&m.db.conn()?, &key, 2, &topic_menu(m.cfg, j.owner_topic()));
+                let mut body = menu::home(m.cfg, j.owner_topic());
+                body["text"] =
+                    json!("Topics are disabled for this bot. You can keep chatting here.");
+                return send(&m.db.conn()?, key, 2, &body);
             }
             Ok(())
         }
-        OwnerCommand::Status => status(m, j, &key),
-        OwnerCommand::Reminders => reminders(m, j, &key),
+        OwnerCommand::Status => status(m, j, key),
+        OwnerCommand::Reminders => reminders(m, j, key),
     }
-}
-
-fn topic_menu(c: &Config, topic: i64) -> Value {
-    let mut body = dm_payload(
-        c,
-        topic,
-        "Send me a question, photo, or voice message. Choose an action or ask in your own words. Commands include /new, /research, /image, /edit, /remind, /status, and /reminders.",
-    );
-    body["reply_markup"] = json!({"inline_keyboard":[
-        [{"text":"Research","callback_data":"menu:research"},{"text":"Draw","callback_data":"menu:draw"}],
-        [{"text":"Edit photo","callback_data":"menu:edit"},{"text":"Reminder","callback_data":"menu:remind"},{"text":"Help","callback_data":"menu:help"}]
-    ]});
-    body
 }
 
 async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) -> Result<()> {
@@ -409,7 +417,12 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
     if me["has_topics_enabled"] != true {
         return Ok(());
     }
-    let name = format!("{label} {}", j.message);
+    let number = if j.event["callback_query"].is_object() {
+        j.id
+    } else {
+        j.message
+    };
+    let name = format!("{label} {number}");
     let result = m
         .api
         .tg(
@@ -424,7 +437,10 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
     j.created_topic = Some(topic);
     let mut db = m.db.conn()?;
     let tx = db.transaction()?;
-    if j.event["message"]["text"] != "/new" && !forwarded_audio(&j.event["message"]) {
+    if j.event["message"].is_object()
+        && j.event["message"]["text"] != "/new"
+        && !forwarded_audio(&j.event["message"])
+    {
         copy_into_topic(&tx, j, key, topic)?;
     }
     let mut notice = dm_with_entities(m, 0, &format!("Continue in {name}."), vec![]);
@@ -432,10 +448,10 @@ async fn open_private_topic(m: &Model<'_>, j: &mut Job, key: &str, label: &str) 
         .as_str()
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     {
-        notice["reply_markup"] = json!({"inline_keyboard":[[{"text":"Open topic","url":format!("https://t.me/{username}/{topic}")}]]});
+        notice["reply_markup"] = json!({"inline_keyboard":[[{"text":"💬 Open topic","url":format!("https://t.me/{username}/{topic}")}]]});
     }
     send(&tx, &format!("{key}-topic"), 2, &notice)?;
-    send(&tx, &format!("{key}-menu"), 2, &topic_menu(m.cfg, topic))?;
+    send(&tx, &format!("{key}-menu"), 2, &menu::home(m.cfg, topic))?;
     tx.commit()?;
     Ok(())
 }
@@ -712,7 +728,7 @@ async fn private_image(
         None => (prompt.to_owned(), None, "Generated image"),
     };
     let encoded = at_stage(m.create_image(&prompt, bytes).await, label)?;
-    let mut body = media_body(m, j, label, encoded);
+    let mut body = menu::with_menu(media_body(m, j, label, encoded));
     if m.cfg.memory_enabled() {
         body["helper_image_brief"] = json!(brief.prompt);
     }
@@ -889,6 +905,17 @@ async fn private(m: &Model<'_>, j: &mut Job) -> Result<()> {
         let caption = msg["caption"].as_str().unwrap_or("");
         remember_owner(m, j, &format!("[Photo] {caption}"))?;
         if caption.trim().is_empty() {
+            if menu::replied_prompt(m, j)? == Some(Prompt::Analyze) {
+                return answer_photo(
+                    m,
+                    j,
+                    &key,
+                    id,
+                    "Describe and identify what is visible in this photo.",
+                    None,
+                )
+                .await;
+            }
             return render_dm(
                 m,
                 j,
@@ -915,6 +942,7 @@ fn forwarded_audio(msg: &Value) -> bool {
 async fn process_recording(m: &Model<'_>, j: &Job, key: &str, msg: &Value) -> Result<()> {
     let forwarded = forwarded_audio(msg);
     let direct_voice = msg["voice"].is_object() && !forwarded;
+    let answer = direct_voice && menu::replied_prompt(m, j)? != Some(Prompt::Transcribe);
     let media = if msg["voice"].is_object() {
         &msg["voice"]
     } else {
@@ -953,7 +981,7 @@ async fn process_recording(m: &Model<'_>, j: &Job, key: &str, msg: &Value) -> Re
         m.transcription(bytes, seconds, format).await,
         "Audio transcription",
     )?;
-    if !direct_voice {
+    if !answer {
         remember_owner(
             m,
             j,
@@ -972,6 +1000,9 @@ async fn process_recording(m: &Model<'_>, j: &Job, key: &str, msg: &Value) -> Re
             vec![],
         )
     };
+    if !answer {
+        body = menu::with_menu(body);
+    }
     if forwarded || direct_voice {
         body["delete_after_delivery"] = json!(j.message);
     }
@@ -987,7 +1018,7 @@ async fn process_recording(m: &Model<'_>, j: &Job, key: &str, msg: &Value) -> Re
         method,
         &body,
     )?;
-    if direct_voice {
+    if answer {
         owner_content(m, j, key, &transcript).await?;
     }
     Ok(())
@@ -1067,23 +1098,6 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<
         return Ok(());
     }
     remember_owner(m, j, &current)?;
-    let reply = &j.event["message"]["reply_to_message"];
-    let menu_action = if reply["chat"]["id"] == m.cfg.owner_chat_id
-        && private_topic(reply) == private_topic(&j.event["message"])
-    {
-        m.db.conn()?.query_row("SELECT key FROM outbound WHERE sent_id=?1 AND status='sent' AND key LIKE 'menu-prompt:%' AND due>?2 ORDER BY id DESC LIMIT 1",params![reply["message_id"].as_i64(),now()-86400],|r|r.get::<_,String>(0)).optional()?
-    } else {
-        None
-    };
-    match menu_action.as_deref().and_then(|key| key.split(':').nth(1)) {
-        Some("research") => return research_command(m, j, key, &current).await,
-        Some("draw") => {
-            return private_image(m, j, key, ImageAction::DrawWithContext, &current).await;
-        }
-        Some("remind") => return extract(m, j, &current, key, true).await,
-        Some("edit") => return private_image(m, j, key, ImageAction::ExplicitEdit, &current).await,
-        _ => {}
-    }
     if let Some(remaining) = current.strip_prefix("/remind ") {
         return extract(m, j, remaining, key, true).await;
     }
@@ -1099,6 +1113,27 @@ async fn owner_content(m: &Model<'_>, j: &Job, key: &str, text: &str) -> Result<
         .or_else(|| current.strip_prefix("/shop "))
     {
         return research_command(m, j, key, query).await;
+    }
+    if let Some(prompt) = menu::replied_prompt(m, j)? {
+        return match prompt {
+            Prompt::Research => research_command(m, j, key, &current).await,
+            Prompt::Draw => private_image(m, j, key, ImageAction::DrawWithContext, &current).await,
+            Prompt::Edit => private_image(m, j, key, ImageAction::ExplicitEdit, &current).await,
+            Prompt::Remind | Prompt::Note => {
+                extract(m, j, &current, key, prompt == Prompt::Remind).await
+            }
+            Prompt::Analyze => match private_input(m, j, &current)?.photo {
+                Some(id) => answer_photo(m, j, key, &id, &current, None).await,
+                None => render_dm(
+                    m,
+                    j,
+                    key,
+                    "Send a photo with your question in the caption.",
+                    vec![],
+                ),
+            },
+            Prompt::Transcribe => render_dm(m, j, key, prompt.question(), vec![]),
+        };
     }
     let PrivateInput {
         photo,
@@ -1464,7 +1499,7 @@ When the task and timing are clear, return clarification null. If the task, timi
             return Ok(());
         }
         let mut body = dm_payload(c, j.owner_topic(), &receipt);
-        body["reply_markup"] = buttons(&[("Cancel", "cancel")], &token);
+        body["reply_markup"] = json!({"inline_keyboard":[[{"text":"❌ Cancel","callback_data":format!("cancel:{token}")}],menu::menu_row()]});
         attach_credit_estimate(m, &mut body);
         send_conversation(&tx, &format!("{key}-reminder"), &body, c.memory_enabled())?;
         tx.commit()?;
@@ -1497,45 +1532,32 @@ fn resolve_time(c: &Config, s: &str) -> Option<DateTime<chrono_tz::Tz>> {
         .from_local_datetime(&NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok()?)
         .single()
 }
-fn buttons(actions: &[(&str, &str)], token: &str) -> Value {
-    json!({"inline_keyboard":[actions.iter().map(|(text,action)| json!({"text":text,"callback_data":format!("{action}:{token}")})).collect::<Vec<_>>() ]})
-}
-
-async fn callback(m: &Model<'_>, job: &Job) -> Result<()> {
+async fn callback(m: &Model<'_>, job: &mut Job) -> Result<()> {
     let cb = &job.event["callback_query"];
-    let data = cb["data"].as_str().unwrap_or("");
-    let mut result = "This action is unavailable.";
-    if cb["from"]["id"] != m.cfg.owner_user_id
-        || cb["message"]["chat"]["id"] != m.cfg.owner_chat_id
-        || cb["message"]["chat"]["type"] != "private"
-    {
+    if !verified_owner_callback(cb, m.cfg) {
         return Ok(());
     }
-    if let Some(action) = data.strip_prefix("menu:") {
-        let topic = private_topic(&cb["message"]);
-        let prompt = match action {
-            "research" => "What should I research?",
-            "draw" => "What should I draw?",
-            "edit" => "How should I edit the photo in this topic?",
-            "remind" => "What should I remind you about, and when?",
-            "help" => "",
-            _ => return Ok(()),
-        };
-        let mut body = if action == "help" {
-            topic_menu(m.cfg, topic)
-        } else {
-            dm_payload(m.cfg, topic, prompt)
-        };
-        if action != "help" {
-            body["reply_markup"] = json!({"force_reply":true});
+    let data = cb["data"].as_str().unwrap_or("");
+    let mut result = "This action is unavailable.";
+    if let Some(name) = data.strip_prefix("menu:")
+        && let Some(action) = menu::action(name)
+    {
+        let key = format!("menu-prompt:{name}:{}", job.id);
+        // Acknowledge before topic creation or a large status query.
+        if let Some(id) = cb["id"].as_str() {
+            let _ = m
+                .api
+                .tg("answerCallbackQuery", json!({"callback_query_id":id}))
+                .await;
         }
-        send(
-            &m.db.conn()?,
-            &format!("menu-prompt:{action}:{}", job.id),
-            2,
-            &body,
-        )?;
-        result = "Ready.";
+        return match action {
+            menu::Action::Control(command) => run_control(m, job, &key, command).await,
+            menu::Action::Ask(prompt) => {
+                let mut body = dm_payload(m.cfg, job.owner_topic(), prompt.question());
+                body["reply_markup"] = json!({"force_reply":true});
+                send(&m.db.conn()?, &key, 2, &body)
+            }
+        };
     }
     if let Some((action, token)) = data.split_once(':')
         && token.len() == 22
@@ -1654,12 +1676,13 @@ fn reminders(m: &Model<'_>, j: &Job, key: &str) -> Result<()> {
             time.format("%Y-%m-%d %H:%M"),
             short(&task, 150)
         ));
-        keyboard.push(vec![json!({"text":format!("Cancel {}",keyboard.len()+1),"callback_data":format!("cancel:{token}")})]);
+        keyboard.push(vec![json!({"text":format!("❌ Cancel {}",keyboard.len()+1),"callback_data":format!("cancel:{token}")})]);
     }
     if keyboard.is_empty() {
         text.push_str("\nNone");
     }
     let mut body = dm_payload(m.cfg, j.owner_topic(), &text);
+    keyboard.push(menu::menu_row());
     body["reply_markup"] = json!({"inline_keyboard":keyboard});
     send(&db, key, 2, &body)
 }
@@ -1955,6 +1978,7 @@ async fn dispatch(api: &Api, c: &Config, db: &Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod menu_tests;
 
     struct Fixture {
         db: Store,
@@ -2070,12 +2094,25 @@ mod tests {
         )?;
         let first = f.db.next_outbound()?.unwrap();
         assert_eq!(first.body["entities"][0]["type"], "bold");
+        assert!(first.body["reply_markup"].is_null());
         assert!(f.db.next_outbound()?.is_none());
         conn.execute("UPDATE outbound SET status='sent' WHERE id=?1", [first.id])?;
         let mut next = f.db.next_outbound()?.unwrap();
-        assert_eq!(next.body["message_thread_id"], 7);
-        decorate_private_delivery(&mut next.body);
-        assert!(next.body.get("helper_previous").is_none());
+        loop {
+            assert_eq!(next.body["message_thread_id"], 7);
+            decorate_private_delivery(&mut next.body);
+            assert!(next.body.get("helper_previous").is_none());
+            conn.execute("UPDATE outbound SET status='sent' WHERE id=?1", [next.id])?;
+            let Some(following) = f.db.next_outbound()? else {
+                break;
+            };
+            assert!(next.body["reply_markup"].is_null());
+            next = following;
+        }
+        assert_eq!(
+            next.body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+            "menu:help"
+        );
         Ok(())
     }
 
@@ -2474,6 +2511,7 @@ mod tests {
                 }
                 _ => {
                     assert!(request.starts_with("POST /botdummy/sendPhoto "));
+                    assert!(body.contains("menu:help"));
                     assert!(body.contains("name=\"photo\"; filename=\"helper.jpg\""));
                     assert!(body.contains("name=\"chat_id\"\r\n\r\n101"));
                     assert!(body.contains("name=\"message_thread_id\"\r\n\r\n7"));
@@ -3667,7 +3705,7 @@ mod tests {
         );
         assert_eq!(
             receipt["reply_markup"]["inline_keyboard"][0][0]["text"],
-            "Cancel"
+            "❌ Cancel"
         );
         assert!(f.db.next_outbound()?.is_none());
         Ok(())
@@ -3736,7 +3774,7 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(buttons.len(), 1);
-        assert_eq!(buttons[0]["text"], "Cancel");
+        assert_eq!(buttons[0]["text"], "❌ Cancel");
         Ok(())
     }
 

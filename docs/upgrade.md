@@ -29,9 +29,9 @@ git rev-parse HEAD > "$BACKUP/commit"
 cp -p "$HELPER_HOME/config.toml" "$BACKUP/config.toml"
 docker inspect --format '{{.Config.Image}}' "$CID" > "$BACKUP/image-name"
 docker image tag "$(docker inspect --format '{{.Image}}' "$CID")" "helper-rollback:${BACKUP##*/}"
-git fetch origin main tag v0.5.0 &&
-  git merge --ff-only v0.5.0 &&
-  test "$(git rev-parse HEAD)" = "$(git rev-parse v0.5.0^{commit})" &&
+git fetch origin main tag v0.6.0 &&
+  git merge --ff-only v0.6.0 &&
+  test "$(git rev-parse HEAD)" = "$(git rev-parse v0.6.0^{commit})" &&
   docker compose build helper
 ```
 
@@ -39,9 +39,11 @@ Save the printed backup path. If your checkout has diverged or already contains 
 
 ## 3. Verify the settings
 
-### From 0.3.0 or 0.4.0
+### From 0.3.0, 0.4.0 or 0.5.0
 
-Keep your existing configuration. Version 0.5.0 defaults to a 30-minute [prompt cache lifetime](setup.md#prompt-caching). The first start adds a table for cache statistics and a cleanup trigger to the existing version 5 database. Previous usage stays in the budget ledger. Cache statistics begin with this upgrade.
+Keep your existing configuration. Upgrading from 0.5.0 preserves the database schema, cache statistics, usage and reminders. The new shortcuts need no extra settings.
+
+When upgrading from 0.3.0 or 0.4.0, the first start adds a table for cache statistics and a cleanup trigger to the existing version 5 database. Previous usage stays in the budget ledger. Cache statistics begin with this upgrade. The default [prompt cache lifetime](setup.md#prompt-caching) is 30 minutes.
 
 Helper keeps the same request cap across all investigations. When upgrading from 0.3.0, the defaults also enable up to three simultaneous investigations and high effort for complex planning and review.
 
@@ -86,7 +88,7 @@ docker compose ps
 docker compose logs --tail=50 helper
 ```
 
-Check for one running container and the startup message. In the owner DM, send `/status` and `/reminders`. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Check the parallel investigation setting and the prompt cache section in `/status`. Zero cache counters are expected before the first model call. Try a short reminder such as “Remind me in five minutes to check the upgrade”. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
+Check for one running container and the startup message. In the owner DM, send `/menu`. Check that the ten shortcuts appear. Tap **📊 Status**, then **🧭 Menu** and **📋 Reminders**. You can also use `/status` and `/reminders` directly. Confirm the renewal date, private balance, topic window and existing reminders. Previous usage in the current period still counts. Check the parallel investigation setting and the prompt cache section in `/status`. Zero cache counters are expected before the first model call. Try a short reminder such as “Remind me in five minutes to check the upgrade”. Test a short voice message and a photo follow-up in one topic. Telegram must confirm the transcript before Helper deletes the voice message.
 
 ## Roll back if needed
 

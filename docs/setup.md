@@ -43,7 +43,7 @@ The container mounts credentials read-only under `/run/secrets`. Paste the disco
 
 ### Budget and upgrade settings
 
-For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0 or 0.4.0 to 0.5.0. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
+For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0, 0.4.0 or 0.5.0 to 0.6.0. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
 
 ```toml
 budget_cents = 10000
@@ -113,6 +113,25 @@ Set `research_parallelism = 1` to run investigations sequentially. Larger batche
 Longer requests show a temporary progress draft in the topic. It lists the stage, assignments, lookups and evidence count. Research continues if the Telegram client cannot display drafts. No fixed deadline, source count or turn count ends a research job. The configured per-request and monthly allocations still apply. Helper reserves funds before each call and leaves room to write up results, so it can finish before spending the full amount. If a further lookup no longer fits, the specialist reports its existing evidence and flags any gaps for the lead. A follow-up message starts a separate request with its own spending cap.
 
 Check exact prices, availability and changing schedules on the linked sites before booking. A partial result identifies a problem with an investigation, its citations, synthesis or review. Helper keeps usable findings from other investigations. Existing v0.3.0 configurations pick up `complex_research_effort` and `research_parallelism` automatically. No database or configuration migration is needed for this change.
+
+## Telegram shortcuts
+
+Open `/menu`, `/start` or `/help` to see the shortcuts. New topics also open
+with this menu. Tap **🧭 Menu** under an answer to return to it. You can
+reuse a shortcut from an older message, even after restarting Helper.
+**📊 Status** shows the current topic's context at the time of the tap.
+**📋 Reminders** shows upcoming reminders across topics.
+
+Reply directly to the shortcut prompt in the same topic to choose a mode.
+For example, reply to **📷 Analyze photo** with a photo alone for a description,
+or include a specific question in the caption. Reply to **🎙️ Transcribe**
+with a voice message for a transcript only. Reply to **📝 Make a note** with
+text or a voice message to get a concise note.
+
+Dismiss Telegram's reply bar to ask an unrelated question. A shortcut
+never changes how later standalone messages are routed. Prompt replies
+work while the delivery record is retained (up to 30 days). Older photos
+and messages still follow the seven-day topic history rules.
 
 ## Image and voice requests
 
