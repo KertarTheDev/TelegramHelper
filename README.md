@@ -64,7 +64,7 @@ Long transcripts arrive as text files.
 ## Upgrading
 
 Follow the [Ubuntu upgrade and rollback guide](docs/upgrade.md). When upgrading
-from 0.3.0, 0.4.0 or 0.5.0 to 0.6.0, keep the existing configuration and database. Earlier
+from 0.3.0, 0.4.0, 0.5.0 or 0.6.0 to 0.6.1, keep the existing configuration and database. Earlier
 installations can use `migrate-config` to prepare a candidate configuration.
 Back up SQLite before switching. New installations default to a US$50
 Helper allowance within a US$100 monthly total.

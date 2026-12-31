@@ -43,7 +43,7 @@ The container mounts credentials read-only under `/run/secrets`. Paste the disco
 
 ### Budget and upgrade settings
 
-For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0, 0.4.0 or 0.5.0 to 0.6.0. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
+For existing installations, follow the [upgrade guide](upgrade.md). Keep the current configuration when upgrading from 0.3.0, 0.4.0, 0.5.0 or 0.6.0 to 0.6.1. For a new installation, edit the matching keys in `$HELPER_HOME/config.toml` and use the renewal day for your grant.
 
 ```toml
 budget_cents = 10000

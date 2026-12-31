@@ -78,27 +78,48 @@ async fn reusable_menu_routes_icons_to_current_topic_without_paid_calls() -> Res
 }
 
 #[tokio::test]
-async fn new_topic_button_acknowledges_before_creation_and_skips_copy() -> Result<()> {
+async fn new_topic_button_starts_while_acknowledgement_is_pending_and_skips_copy() -> Result<()> {
     let mut f = Fixture::new()?;
-    let (base, server) = mock_http(
-        [
-            (200, json!({"ok":true,"result":true})),
-            (
-                200,
-                json!({"ok":true,"result":{"has_topics_enabled":true,"username":"helper_test_bot"}}),
-            ),
-            (200, json!({"ok":true,"result":{"message_thread_id":17}})),
-        ],
-        |i, request, body| match i {
-            0 => assert_eq!(body["callback_query_id"], "tap"),
-            1 => assert!(request.contains("/getMe ")),
-            _ => assert!(request.contains("/createForumTopic ")),
-        },
-    )?;
-    f.api.use_mock_telegram(base);
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    f.api
+        .use_mock_telegram(format!("http://{}", socket.local_addr()?));
+    let server = std::thread::spawn(move || {
+        // Hold both responses until both requests arrive. A serialized
+        // callback handler could never get past the first request here.
+        let mut ack = None;
+        let mut me = None;
+        for _ in 0..2 {
+            let (mut stream, _) = socket.accept().unwrap();
+            let (line, bytes) = mock_read(&mut stream);
+            if line.contains("/answerCallbackQuery ") {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap()["callback_query_id"],
+                    "tap"
+                );
+                ack = Some(stream);
+            } else {
+                assert!(line.contains("/getMe "));
+                me = Some(stream);
+            }
+        }
+        mock_write(
+            &mut me.unwrap(),
+            200,
+            br#"{"ok":true,"result":{"has_topics_enabled":true,"username":"helper_test_bot"}}"#,
+        );
+        let (mut stream, _) = socket.accept().unwrap();
+        let (line, _) = mock_read(&mut stream);
+        assert!(line.contains("/createForumTopic "));
+        mock_write(&mut ack.unwrap(), 200, br#"{"ok":true,"result":true}"#);
+        mock_write(
+            &mut stream,
+            200,
+            br#"{"ok":true,"result":{"message_thread_id":17}}"#,
+        );
+    });
     let mut new = tap(1, "new");
     new["callback_query"]["id"] = json!("tap");
-    let notice = control(&f, new).await?;
+    let notice = tokio::time::timeout(Duration::from_secs(3), control(&f, new)).await??;
     server.join().unwrap();
     assert_eq!(
         notice["reply_markup"]["inline_keyboard"][0][0]["text"],
@@ -215,5 +236,140 @@ async fn analyze_shortcut_handles_photo_without_caption() -> Result<()> {
     private(&f.model(), &mut job).await?;
     server.join().unwrap();
     assert_eq!(f.db.next_outbound()?.unwrap().body["text"], "A bicycle.");
+    Ok(())
+}
+
+// Exercise both queues, starting with the control worker and dispatcher asleep.
+#[tokio::test]
+async fn successive_menu_taps_wake_both_workers() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    f.api
+        .use_mock_telegram(format!("http://{}", socket.local_addr()?));
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = socket.accept().unwrap();
+            let (line, data) = mock_read(&mut stream);
+            let body: Value = serde_json::from_slice(&data).unwrap();
+            let reply = if line.contains("/answerCallbackQuery ") {
+                json!(true)
+            } else {
+                assert!(line.contains("/sendMessage "));
+                assert_eq!(body["message_thread_id"], 7);
+                json!({"message_id":42})
+            };
+            mock_write(
+                &mut stream,
+                200,
+                json!({"ok":true,"result":reply}).to_string().as_bytes(),
+            );
+            sent.send((std::time::Instant::now(), body)).unwrap();
+        }
+    });
+    let model = f.model();
+    let exercise = async {
+        for (id, name) in [(1, "help"), (2, "note")] {
+            let mut event = tap(id, name);
+            event["callback_query"]["id"] = json!(name);
+            let start = std::time::Instant::now();
+            f.db.ingest(&f.config, &[event.clone(), event])?;
+            let mut ack = false;
+            let mut reply = false;
+            for _ in 0..2 {
+                let (when, body) = received.recv().await.unwrap();
+                eprintln!(
+                    "{name} {} after {:?}",
+                    if body["text"].is_string() {
+                        "reply"
+                    } else {
+                        "ack"
+                    },
+                    when - start
+                );
+                if body["text"].is_string() {
+                    assert_eq!(body["reply_markup"]["force_reply"] == true, name == "note");
+                    reply = true;
+                } else {
+                    assert_eq!(body["callback_query_id"], name);
+                    ack = true;
+                }
+            }
+            assert!(reply && ack);
+            // Even the second tap must finish before the old fixed
+            // 1.1-second inter-message delay. Leave headroom for slow CI.
+            assert!(start.elapsed() < Duration::from_millis(900));
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::select! {
+            biased;
+            result=worker(&model,JobLane::Control)=>result,
+            result=dispatch(&f.api,&f.config,&f.db)=>result,
+            result=exercise=>result,
+        }
+    })
+    .await??;
+    server.join().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn menu_preempts_queued_pages_and_obeys_telegram_backoff() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let ok = |id| (200, json!({"ok":true,"result":{"message_id":id}}));
+    let (base, server) = mock_http(
+        [
+            ok(41),
+            (
+                429,
+                json!({"ok":false,"error_code":429,"parameters":{"retry_after":1}}),
+            ),
+            ok(42),
+            ok(43),
+        ],
+        move |_, request, body| {
+            assert!(request.contains("/sendMessage "));
+            sent.send((Instant::now(), body["text"].as_str().unwrap().to_owned()))
+                .unwrap();
+        },
+    )?;
+    f.api.use_mock_telegram(base);
+    let db = f.db.conn()?;
+    dm(&db, &f.config, "part1", 2, "First page")?;
+    dm(&db, &f.config, "part2", 2, "Second page")?;
+    let model = f.model();
+    let exercise = async {
+        let (first, text) = received.recv().await.unwrap();
+        assert!(text.starts_with("First page"));
+        f.db.ingest(&f.config, &[tap(1, "note")])?;
+        let (button, text) = received.recv().await.unwrap();
+        assert!(text.starts_with(Prompt::Note.question()));
+        assert!(button - first < Duration::from_millis(900));
+        f.db.ingest(&f.config, &[tap(2, "reminders")])?;
+        let (retry, again) = received.recv().await.unwrap();
+        assert_eq!(again, text);
+        assert!(retry - button >= Duration::from_secs(1));
+        let (_, text) = received.recv().await.unwrap();
+        assert!(text.starts_with("Scheduled reminders"));
+        let status: String =
+            db.query_row("SELECT status FROM outbound WHERE key='part2'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(status, "queued");
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::select! {
+            biased;
+            result=worker(&model,JobLane::Control)=>result,
+            result=dispatch(&f.api,&f.config,&f.db)=>result,
+            result=exercise=>result,
+        }
+    })
+    .await??;
+    server.join().unwrap();
     Ok(())
 }

@@ -14,6 +14,7 @@ use std::{
 pub struct Api {
     client: Client,
     research_client: Client,
+    callback_slots: std::sync::Arc<tokio::sync::Semaphore>,
     telegram: String,
     telegram_base: String,
     openai: String,
@@ -80,12 +81,29 @@ impl Api {
             // Keep the connect timeout and TCP keepalives. A non-streamed
             // generation may stay silent until the entire response is ready.
             research_client: client().build()?,
+            callback_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             client: client().timeout(Duration::from_secs(90)).build()?,
             telegram,
             telegram_base: "https://api.telegram.org".into(),
             openai,
             openai_base: "https://api.openai.com/v1".into(),
         })
+    }
+    // The spinner acknowledgement is ephemeral. Do not hold the control
+    // worker or durable outbox while waiting for its network round trip.
+    pub async fn acknowledge_callback(&self, payload: Value) {
+        let Ok(permit) = self.callback_slots.clone().acquire_owned().await else {
+            return;
+        };
+        let api = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                api.tg("answerCallbackQuery", payload),
+            )
+            .await;
+        });
     }
     pub async fn tg(&self, method: &str, payload: Value) -> Result<Value> {
         let req = self

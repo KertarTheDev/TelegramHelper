@@ -1,10 +1,26 @@
 use crate::{Config, Result, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 
 #[derive(Clone)]
-pub struct Store(PathBuf);
+pub struct Store {
+    path: PathBuf,
+    wake: Arc<Wakeups>,
+}
+
+// One consumer per queue. notify_one retains a permit if a commit lands
+// between checking SQLite and beginning to wait. The database owns the work.
+#[derive(Default)]
+struct Wakeups {
+    control: Notify,
+    request: Notify,
+    research: Notify,
+    delivery: Notify,
+}
+
+pub const INTERACTIVE_PRIORITY: i64 = 1;
 
 #[derive(Clone, Copy)]
 pub enum JobLane {
@@ -72,8 +88,22 @@ pub struct Outbound {
 }
 
 impl Store {
+    pub fn job_signal(&self, lane: JobLane) -> &Notify {
+        match lane {
+            JobLane::Control => &self.wake.control,
+            JobLane::Request => &self.wake.request,
+            JobLane::Research => &self.wake.research,
+        }
+    }
+    pub fn delivery_signal(&self) -> &Notify {
+        &self.wake.delivery
+    }
+
     pub fn new(path: PathBuf) -> Result<Self> {
-        let this = Self(path);
+        let this = Self {
+            path,
+            wake: Arc::default(),
+        };
         let mut db = this.conn()?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
         if version > 5 {
@@ -123,7 +153,7 @@ impl Store {
         Ok(this)
     }
     pub fn conn(&self) -> Result<Connection> {
-        let db = Connection::open(&self.0)?;
+        let db = Connection::open(&self.path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "secure_delete", true)?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -149,9 +179,8 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(previous) = previous
-            && at.saturating_sub(previous) >= 86400
-        {
+        let gap = previous.filter(|previous| at.saturating_sub(*previous) >= 86400);
+        if let Some(previous) = gap {
             dm(
                 &tx,
                 cfg,
@@ -162,6 +191,9 @@ impl Store {
         }
         tx.execute("INSERT INTO settings VALUES('poll_healthy',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[at])?;
         tx.commit()?;
+        if gap.is_some() {
+            self.delivery_signal().notify_one();
+        }
         Ok(())
     }
     pub fn ingest(&self, cfg: &Config, updates: &[Value]) -> Result<()> {
@@ -171,6 +203,8 @@ impl Store {
             tx.execute("DELETE FROM updates WHERE seen<?1", [now() - 6 * 86400])?;
         }
         let mut max_id = None;
+        let mut controls = false;
+        let mut requests = false;
         let mut ordered: Vec<_> = updates.iter().collect();
         ordered.sort_by_key(|event| event["update_id"].as_i64());
         for event in ordered {
@@ -188,6 +222,7 @@ impl Store {
             if !event["callback_query"].is_null() {
                 let cb = &event["callback_query"];
                 if verified_owner_callback(cb, cfg) {
+                    controls = true;
                     tx.execute("INSERT INTO jobs(lane, event, chat, message, root, created) VALUES (?1,?2,?3,0,0,?4)",params![JobLane::Control as i64,event.to_string(),cfg.owner_chat_id,now()])?;
                 }
                 continue;
@@ -204,8 +239,10 @@ impl Store {
                 let lane = if !msg["forward_origin"].is_object()
                     && msg["text"].as_str().and_then(OwnerCommand::parse).is_some()
                 {
+                    controls = true;
                     JobLane::Control
                 } else {
+                    requests = true;
                     JobLane::Request
                 };
                 tx.execute("INSERT INTO jobs(lane,event,chat,message,root,created) VALUES(?1,?2,?3,?4,0,?5)",params![lane as i64,event.to_string(),chat,mid,now()])?;
@@ -215,6 +252,12 @@ impl Store {
             tx.execute("INSERT INTO cursor VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET next=excluded.next,seen=excluded.seen",params![id+1,now()])?;
         }
         tx.commit()?;
+        if controls {
+            self.job_signal(JobLane::Control).notify_one();
+        }
+        if requests {
+            self.job_signal(JobLane::Request).notify_one();
+        }
         Ok(())
     }
     pub fn job(&self, lane: JobLane) -> Result<Option<Job>> {
@@ -353,13 +396,16 @@ impl Store {
         Ok(context)
     }
     pub fn next_outbound(&self) -> Result<Option<Outbound>> {
+        self.claim_outbound(i64::MAX)
+    }
+    pub fn claim_outbound(&self, max_priority: i64) -> Result<Option<Outbound>> {
         Ok(self.conn()?.query_row(
             "UPDATE outbound SET status='sending',attempts=attempts+1
-             WHERE id=(SELECT id FROM outbound WHERE status='queued' AND due<=?1
+             WHERE id=(SELECT id FROM outbound WHERE status='queued' AND due<=?1 AND priority<=?2
                  AND (json_extract(body,'$.helper_previous') IS NULL OR EXISTS(
                      SELECT 1 FROM outbound prior WHERE prior.key=json_extract(outbound.body,'$.helper_previous') AND prior.status='sent'))
                  ORDER BY priority,id LIMIT 1) RETURNING id,method,body,attempts",
-            [now()], |r| {
+            params![now(),max_priority], |r| {
                 let raw:String=r.get(2)?;
                 Ok(Outbound{id:r.get(0)?,method:r.get(1)?,body:serde_json::from_str(&raw).unwrap_or(Value::Null),attempts:r.get(3)?})
             }).optional()?)
